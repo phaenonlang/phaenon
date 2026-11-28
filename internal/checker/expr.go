@@ -409,6 +409,19 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 	shape := types.Shape{}
 	isShape := true
 	var keys, values []types.Type
+	// PHP's type of the literal, beside its type and with the same keys:
+	// each element's PHP type where a docblock refines one (refined), as
+	// PHPStan's native type of the literal is the shape of its elements'
+	// native types. A literal with nothing refined is as certain as its
+	// type (flow.go).
+	var phpShape types.Shape
+	var phpValues []types.Type
+	refined, keyRefined := false, false
+	put := func(entry types.ShapeEntry, php types.Type) {
+		shape.Entries = upsert(shape.Entries, entry)
+		entry.Type = php
+		phpShape.Entries = upsert(phpShape.Entries, entry)
+	}
 	nextInt := int64(0)
 	// positioned says nextInt is where the next unkeyed item goes for
 	// certain: not after an unpacked value of unknown length.
@@ -452,9 +465,14 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 							entry.Optional = before.Optional
 						}
 					}
+					php := entry.Type
+					if before, ok := shapeEntry(phpShape, entry); ok && !se.IsInt && se.Optional {
+						php = types.MakeUnion(before.Type, se.Type)
+					}
 					keys = append(keys, shapeEntryKey(entry))
-					shape.Entries = upsert(shape.Entries, entry)
+					put(entry, php)
 					values = append(values, se.Type)
+					phpValues = append(phpValues, se.Type)
 					nonEmpty = nonEmpty || !entry.Optional
 				}
 				continue
@@ -480,13 +498,14 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 			})
 			keys = append(keys, k)
 			values = append(values, v)
+			phpValues = append(phpValues, v)
 			if !types.IsSubtype(k, types.TInt, nil) {
 				isList = false
 			}
 			continue
 		}
 		nonEmpty = true
-		var ev types.Type
+		var ev, pv types.Type
 		if item.Key != nil {
 			kt, stored := x.keyExpr(item.Key, env)
 			x.nullOffset(kt, item.Key.Span())
@@ -495,11 +514,15 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 				entryExpected = sh
 			}
 			ev = x.expr(item.Value, env, entryExpected)
+			pv = x.literalElementPHP(item.Value, ev, env, &refined)
+			if g := x.guaranteedOf(item.Key, env); g != nil && !types.Equal(g, kt) {
+				keyRefined = true
+			}
 			keys = append(keys, stored)
 			switch k := kt.(type) {
 			case types.StringLit:
 				if n, err := strconv.ParseInt(k.V, 10, 64); err == nil && strconv.FormatInt(n, 10) == k.V {
-					shape.Entries = upsert(shape.Entries, types.ShapeEntry{IsInt: true, IntKey: n, Type: ev})
+					put(types.ShapeEntry{IsInt: true, IntKey: n, Type: ev}, pv)
 					if n >= nextInt {
 						nextInt = n + 1
 					}
@@ -507,7 +530,7 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 						isList = false
 					}
 				} else {
-					shape.Entries = upsert(shape.Entries, types.ShapeEntry{Key: k.V, Type: ev})
+					put(types.ShapeEntry{Key: k.V, Type: ev}, pv)
 					isList = false
 				}
 			case types.Int:
@@ -515,7 +538,7 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 					if k.Lo != nextInt {
 						isList = false
 					}
-					shape.Entries = upsert(shape.Entries, types.ShapeEntry{IsInt: true, IntKey: k.Lo, Type: ev})
+					put(types.ShapeEntry{IsInt: true, IntKey: k.Lo, Type: ev}, pv)
 					if k.Lo >= nextInt {
 						nextInt = k.Lo + 1
 					}
@@ -528,7 +551,7 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 				if k.V {
 					n = 1
 				}
-				shape.Entries = upsert(shape.Entries, types.ShapeEntry{IsInt: true, IntKey: n, Type: ev})
+				put(types.ShapeEntry{IsInt: true, IntKey: n, Type: ev}, pv)
 				isList = false
 			default:
 				isShape = false
@@ -545,24 +568,54 @@ func (x *fnCtx) arrayLit(e *ast.ArrayLit, env *state, expected types.Type) types
 				entryExpected = sh
 			}
 			ev = x.expr(item.Value, env, entryExpected)
+			pv = x.literalElementPHP(item.Value, ev, env, &refined)
 			if len(e.Items) == 2 && item == e.Items[0] {
 				x.noteRecv(e, ev) // [$this, 'name'] may name a private method
 			}
 			keys = append(keys, types.IntLit(nextInt))
-			shape.Entries = upsert(shape.Entries, types.ShapeEntry{IsInt: true, IntKey: nextInt, Type: ev})
+			put(types.ShapeEntry{IsInt: true, IntKey: nextInt, Type: ev}, pv)
 			nextInt++
 		}
 		values = append(values, ev)
+		phpValues = append(phpValues, pv)
 	}
 	if !hasItems {
+		x.noteFlow(e, nil, nil)
 		return types.Shape{List: true} // [] is an empty list
 	}
 	_ = expectedKey
+	var t, php types.Type
 	if isShape && len(shape.Entries) <= 32 {
-		shape.List = isList
-		return shape
+		shape.List, phpShape.List = isList, isList
+		t, php = shape, phpShape
+	} else {
+		t = types.Array{Key: types.MakeUnion(keys...), Value: types.MakeUnion(values...), List: isList, NonEmpty: nonEmpty}
+		php = types.Array{Key: types.MakeUnion(keys...), Value: types.MakeUnion(phpValues...), List: isList, NonEmpty: nonEmpty}
 	}
-	return types.Array{Key: types.MakeUnion(keys...), Value: types.MakeUnion(values...), List: isList, NonEmpty: nonEmpty}
+	switch {
+	case keyRefined:
+		// A key a docblock refines may be any key to PHP: the literal is an
+		// array of what PHP guarantees of its elements.
+		php = types.Array{Key: types.TArrayKey, Value: types.MakeUnion(phpValues...), NonEmpty: nonEmpty}
+	case !refined:
+		php = nil
+	}
+	x.noteFlow(e, php, t)
+	return t
+}
+
+// literalElementPHP is PHP's type of an element e of an array literal,
+// typed t: what PHP guarantees of it, or t where that is t; refined is set
+// where the two differ.
+func (x *fnCtx) literalElementPHP(e ast.Expr, t types.Type, env *state, refined *bool) types.Type {
+	g := x.guaranteedOf(e, env)
+	if g == nil {
+		return t
+	}
+	if !types.Equal(g, t) {
+		*refined = true
+	}
+	return g
 }
 
 // unpackedShape is the shape an unpacked value spreads as: itself, or for
@@ -3451,14 +3504,35 @@ func (x *fnCtx) coalesce(e *ast.Binary, env *state, expected types.Type) types.T
 		}
 	}
 	// The right side is evaluated only when the left is null: narrow.
+	leftNative := x.guaranteedOf(e.Left, env)
 	rightEnv := env.clone()
 	right := x.expr(e.Right, rightEnv, expected)
+	rightNative := x.guaranteedOf(e.Right, rightEnv)
 	if rightEnv.dead {
 		// `$a['k'] ?? throw …`: past it, the left was set, and not null.
 		x.narrowPath(env, e.Left, types.StripNull(left), false)
 	}
 	*env = *join(env, rightEnv)
-	return types.MakeUnion(types.StripNull(left), right)
+	t := types.MakeUnion(types.StripNull(left), right)
+	// What PHP guarantees of it: of the left side without null, or of the
+	// right (flow.go).
+	switch {
+	case leftNative == nil && rightNative == nil:
+		delete(x.flowNatives, e)
+	case rightEnv.dead:
+		x.noteFlow(e, types.StripNull(orType(leftNative, left)), t)
+	default:
+		x.noteFlow(e, types.MakeUnion(types.StripNull(orType(leftNative, left)), orType(rightNative, right)), t)
+	}
+	return t
+}
+
+// orType is t, or else where t is nil.
+func orType(t, otherwise types.Type) types.Type {
+	if t != nil {
+		return t
+	}
+	return otherwise
 }
 
 // nullableChain reports a property or method chain one of whose receivers
@@ -3617,14 +3691,20 @@ func (x *fnCtx) assign(e *ast.Assign, env *state) types.Type {
 		vt := x.expr(e.Value, env, expected)
 		plain := x.plainValue(e.Value, env) // as the value is read, before the write
 		if lit, ok := e.Target.(*ast.ArrayLit); ok {
-			x.destructure(lit, vt, env, e.S, e.Value)
+			x.destructure(lit, vt, env, e.S, e.Value, nil)
 			return vt
 		}
+		callNative := x.calleeNative(e.Value, env)
 		x.bind(e.Value, e.Target, vt, env, e.S)
 		if v, ok := e.Target.(*ast.Variable); ok {
 			env.setNative(v.Name, x.guaranteedOf(e.Value, env))
 			if plain {
 				env.guarantee(v.Name)
+			}
+			if callNative != nil {
+				info := env.vars[v.Name]
+				info.callNative = callNative
+				env.vars[v.Name] = info
 			}
 			x.rememberCondition(v.Name, e.Value, env)
 			x.rememberKeyOf(e, v.Name, e.Value, env)
@@ -3944,7 +4024,7 @@ func (x *fnCtx) assignFrom(value ast.Expr, target ast.Expr, vt types.Type, env *
 			x.keepWritten(env, key, php, vt, certain)
 		}
 	case *ast.ArrayLit:
-		x.destructure(t, vt, env, span, nil)
+		x.destructure(t, vt, env, span, nil, nil)
 	case *ast.VariableVariable:
 		x.expr(t.Expr, env, nil)
 		x.removed(t.S, "variable variables ($$x)", "a map<string, mixed>")
@@ -5121,8 +5201,10 @@ func shapeEntriesForKeys(s types.Shape, key, vt types.Type) ([]types.ShapeEntry,
 
 // destructure handles [$a, 'k' => $b] = value. src, when given, is the
 // value's expression: an offset narrowed on it (`is_array($reply[1] ??
-// null)`) is what the matching variable receives.
-func (x *fnCtx) destructure(t *ast.ArrayLit, vt types.Type, env *state, span ast.Span, src ast.Expr) {
+// null)`) is what the matching variable receives. php is PHP's type of a
+// value no expression gives, a nested pattern's or a foreach's, nil where
+// it is the checker's.
+func (x *fnCtx) destructure(t *ast.ArrayLit, vt types.Type, env *state, span ast.Span, src ast.Expr, php types.Type) {
 	if t.Kind == ast.ArrayList {
 		x.removed(t.S, "list()", "[...] destructuring")
 	}
@@ -5131,12 +5213,15 @@ func (x *fnCtx) destructure(t *ast.ArrayLit, vt types.Type, env *state, span ast
 		// null, and throws for an object that is no ArrayAccess.
 		x.report(t.S, P2302, "cannot use array destructuring on %s", x.typeName(vt))
 	}
-	// PHP's type of the value destructured, which gives a property or an
-	// offset written the PHP type of its element (destructuredPHP).
-	var phpSource types.Type
+	// PHP's type of the value destructured, which gives a variable, a
+	// property or an offset written the PHP type of its element
+	// (elementPHP): under `[$w, $h] = $img->size()` with `@return
+	// array{positive-int, positive-int}` over `array`, $w is mixed to PHP.
+	phpSource := php
 	if src != nil {
 		phpSource = x.nativeOr(src, vt, env)
 	}
+	uncertain := phpSource != nil && !types.Equal(phpSource, vt)
 	pos := int64(0)
 	for _, item := range t.Items {
 		if item == nil {
@@ -5209,10 +5294,29 @@ func (x *fnCtx) destructure(t *ast.ArrayLit, vt types.Type, env *state, span ast
 				x.byRef[v.Name] = true
 			}
 		}
-		x.bind(nil, item.Value, elem, env, span)
-		if _, isVar := unparen(item.Value).(*ast.Variable); !isVar && phpSource != nil {
-			if php := elementPHP(phpSource, keyT); php != nil {
-				x.writtenPHP(env, item.Value, php)
+		// A variable or a nested pattern holds the element's PHP type where
+		// PHP's type of the value is not the checker's, mixed where PHP's
+		// type gives none.
+		var elemPHP types.Type
+		if uncertain {
+			if elemPHP = elementPHP(phpSource, keyT); elemPHP == nil {
+				elemPHP = types.TMixed
+			}
+		}
+		switch target := item.Value.(type) {
+		case *ast.ArrayLit:
+			x.destructure(target, elem, env, span, nil, elemPHP)
+		case *ast.Variable:
+			x.bind(nil, item.Value, elem, env, span)
+			if elemPHP != nil && target.Name != "this" {
+				env.setNative(target.Name, elemPHP)
+			}
+		default:
+			x.bind(nil, item.Value, elem, env, span)
+			if phpSource != nil {
+				if php := elementPHP(phpSource, keyT); php != nil {
+					x.writtenPHP(env, item.Value, php)
+				}
 			}
 		}
 	}
