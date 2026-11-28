@@ -252,7 +252,7 @@ func (x *fnCtx) exprStmt(s *ast.ExprStmt, env *state) {
 	case isNewExpr(assign.Value) || isClassConstExpr(assign.Value):
 		held := vt
 		if isNewExpr(assign.Value) {
-			held = withoutTypeArgs(vt)
+			held = withoutTypeArgs(vt, true) // the class of a `new`, which PHP guarantees
 		}
 		if !x.varTagHolds(held, declared, 0) {
 			x.report(s.S, P2212, "@var %s is not a subtype of the assigned %s", x.typeName(declared), x.typeName(vt))
@@ -2127,7 +2127,7 @@ func (x *fnCtx) returnStmt(s *ast.Return, env *state) {
 		case isNewExpr(s.Expr) || isClassConstExpr(s.Expr):
 			held := t
 			if isNewExpr(s.Expr) {
-				held = withoutTypeArgs(t)
+				held = withoutTypeArgs(t, true) // the class of a `new`, which PHP guarantees
 			}
 			if !x.varTagHolds(held, declared, 0) {
 				x.report(s.S, P2212, "@var %s is not a subtype of the returned %s", x.typeName(declared), x.typeName(t))
