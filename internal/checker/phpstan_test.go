@@ -171,11 +171,18 @@ func TestPHPStanParity(t *testing.T) {
 		// is not (850), where PHPStan has both always true. And of
 		// [static::class, 'inst'] in a static body (847), always false in
 		// PHPStan too, which the checker leaves uncertain: a class-string
-		// decides no test false (callableTarget.method). And a
-		// callable-string is_string() proved given for a non-falsy-string,
-		// which the checker reads as a non-empty-string, where PHPStan
-		// refuses it: '0' names no function.
-		"is-callable.phn": {"function.impossibleType": {498, 808, 847, 910, 929}, "function.alreadyNarrowedType": {850, 883}, "argument.type": {635}},
+		// decides no test false (callableTarget.method). Of
+		// [static::class, 'run'] in a trait's body that is not static
+		// (992), always false in PHPStan in the context of each class that
+		// uses the trait, where PHP binds $this for an object of each, and
+		// not of a subclass of the one that is not final. A trait no class
+		// uses, which PHPStan does not analyse (1061), and in which the
+		// test decides nothing. And a callable-string is_string() proved
+		// given for a non-falsy-string, which the checker reads as a
+		// non-empty-string, where PHPStan refuses it: '0' names no
+		// function.
+		"is-callable.phn": {"function.impossibleType": {498, 808, 847, 910, 929, 992}, "function.alreadyNarrowedType": {850, 883},
+			"argument.type": {635}, "trait.unused": {1061}},
 		// settype($zs, 'array') of what json_decode() gave, found truthy:
 		// PHPStan's settype() extension types the value by the @var tag,
 		// a list, and calls the test after it always true. That is true

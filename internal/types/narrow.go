@@ -305,21 +305,35 @@ const (
 
 // CalledFrom is h for a test of a callable made in a body that runs in the
 // scope of class, with $this where hasThis is set; class is empty where
-// the scope is not known, as in a trait's body. A method that is not
-// static, named by a class's name, is a callable only where PHP binds it
-// $this: where the body has $this and its scope is the class named or a
-// subclass of it (zend_is_callable_check_class()). And __call() answers a
-// method the class lacks, named so, where $this is an object of the
-// class. A comparison's own modes (acceptingBenevolent, phpstanShapes) are
-// made around h, never inside it.
+// the scope is not known. A method that is not static, named by a class's
+// name, is a callable only where PHP binds it $this: where the body has
+// $this and its scope is the class named or a subclass of it
+// (zend_is_callable_check_class()). And __call() answers a method the
+// class lacks, named so, where $this is an object of the class. A
+// comparison's own modes (acceptingBenevolent, phpstanShapes) are made
+// around h, never inside it.
 func CalledFrom(h Hierarchy, class string, hasThis bool) Hierarchy {
 	return callingScope{Hierarchy: h, class: class, hasThis: hasThis}
+}
+
+// CalledFromTrait is CalledFrom for the body of a trait, which PHP runs in
+// the scope of each class that uses it, users, and in which self, static
+// and $this name the trait (design/checker.md, "A trait sees its users").
+// A test there is answered in each user's scope, the trait's name read as
+// the user's, and decided only where every user gives one answer: PHPStan
+// analyses the body once in the context of each user. A trait no class
+// uses decides nothing.
+func CalledFromTrait(h Hierarchy, trait string, users []string, hasThis bool) Hierarchy {
+	return callingScope{Hierarchy: h, class: trait, hasThis: hasThis, trait: true, users: users}
 }
 
 type callingScope struct {
 	Hierarchy
 	class   string
 	hasThis bool
+	// trait says class is a trait's, whose body runs in its users' scopes.
+	trait bool
+	users []string
 }
 
 // scopeOf is the scope CalledFrom gave h, ok false where it gave none.
@@ -425,26 +439,54 @@ type callableTarget struct {
 //     them. It is none otherwise, a class final by its docblock included,
 //     as PHPStan's ObjectType::hasMethod() reads @final.
 //
-// By a class-string it is never none, only uncertain: a class-string<C>
+// In a trait's body it is what the classes that use the trait answer
+// (CalledFromTrait, byUsers). By a class-string it is never none, only
+// uncertain: a class-string<C>
 // comes from a docblock as a rule, which PHPStan does not take as certain,
 // while an array built of it has no native type here (nativeOf), so that
 // a test found false from it would be a finding PHPStan does not make.
 // Where it is a callable, PHPStan takes the array for one as well.
 func (t callableTarget) method(name string, h Hierarchy) certainty {
-	found := t.found(name, h)
+	scope, known := scopeOf(h)
+	found := perhaps
+	switch {
+	case !known || !scope.trait:
+		found = t.found(name, h, scope, known)
+	case len(scope.users) > 0:
+		found = t.byUsers(name, h, scope)
+	}
 	if found == certainlyNot && t.byName && !t.exact {
 		return perhaps
 	}
 	return found
 }
 
-// found is method as PHP answers it, a class-string's none included.
-func (t callableTarget) found(name string, h Hierarchy) certainty {
+// byUsers is found in a trait's body: what each class that uses the trait
+// answers in its own scope, the trait's name read as the class's, where
+// every one gives the same answer, and uncertain where they differ.
+func (t callableTarget) byUsers(name string, h Hierarchy, scope callingScope) certainty {
+	var answer certainty
+	for i, u := range scope.users {
+		in := t
+		if strings.EqualFold(t.class, scope.class) {
+			in.class = u
+		}
+		a := in.found(name, h, callingScope{class: u, hasThis: scope.hasThis}, true)
+		if i > 0 && a != answer {
+			return perhaps
+		}
+		answer = a
+	}
+	return answer
+}
+
+// found is method as PHP answers it in scope (known where CalledFrom gave
+// it), a class-string's none included.
+func (t callableTarget) found(name string, h Hierarchy, scope callingScope, known bool) certainty {
 	has, static, abstract := h.HasMethod(t.class, name)
 	// A Closure is invoked through __invoke(), which its stub leaves out as
 	// PHP's own class does.
 	has = has || strings.EqualFold(t.class, "Closure") && strings.EqualFold(name, "__invoke")
-	scope, known := scopeOf(h)
 	mayHaveThis := !known || scope.hasThis
 	switch {
 	case has && !t.byName:

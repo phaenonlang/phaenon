@@ -2430,15 +2430,44 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 
 // calledFrom is the program as a test of a callable made in this body
 // sees it: with the class whose scope the body runs in and whether it has
-// $this (types.CalledFrom). A trait's body runs in its users' scopes, and
-// an anonymous class is asked of the hierarchy by no name: the scope is
-// not known in either.
+// $this (types.CalledFrom). A trait's body runs in the scope of each class
+// that uses it, through another trait too, but for one whose own method
+// replaces the trait's (runsBody), as traitUserConstants reads them
+// (types.CalledFromTrait). An anonymous class is asked of the hierarchy by
+// no name, and its scope is not known.
 func (x *fnCtx) calledFrom() types.Hierarchy {
-	class := ""
-	if c := x.class; c != nil && c.Kind != ast.KindTrait && !c.Anonymous {
-		class = c.Name
+	c := x.class
+	switch {
+	case c == nil || c.Anonymous:
+		return types.CalledFrom(x.p(), "", !x.static)
+	case c.Kind == ast.KindTrait:
+		method := x.method
+		for e := x; method == nil && e.enclosing != nil; e = e.enclosing {
+			method = e.enclosing.method
+		}
+		seen := map[string]bool{}
+		var users []string
+		var walk func(t *program.Class)
+		walk = func(t *program.Class) {
+			if seen[strings.ToLower(t.Name)] {
+				return
+			}
+			seen[strings.ToLower(t.Name)] = true
+			for _, u := range x.p().TraitUsers(t.Name) {
+				u.Signature()
+				switch {
+				case method != nil && !runsBody(u, method):
+				case u.Kind == ast.KindTrait:
+					walk(u)
+				default:
+					users = append(users, u.Name)
+				}
+			}
+		}
+		walk(c)
+		return types.CalledFromTrait(x.p(), c.Name, users, !x.static)
 	}
-	return types.CalledFrom(x.p(), class, !x.static)
+	return types.CalledFrom(x.p(), c.Name, !x.static)
 }
 
 // subtract is types.Subtract with enums expanded into their cases first, so

@@ -951,3 +951,126 @@ function classStrings(string $row, string $any): int
     }
     return 0;
 }
+
+// A trait's body runs in the scope of each class that uses it, where self,
+// static and $this name that class: the test is decided where every one
+// of them gives the same answer, as PHPStan, which analyses the body in
+// the context of each, does. A trait no class uses decides nothing.
+
+trait Boots
+{
+    abstract public static function make(): int;
+
+    public static function bootAll(): int
+    {
+        $late = [static::class, 'boot'];
+        $own = [self::class, 'boot'];
+        $run = [self::class, 'run'];
+        $made = [self::class, 'make'];
+        if (is_callable($late)) { // want P2402 "is always true"
+            return 1;
+        }
+        if (is_callable($own)) { // want P2402 "is always true"
+            return 2;
+        }
+        if (is_callable($run)) { // want P2402 "is always false"
+            return 3;
+        }
+        if (is_callable($made)) { // want P2402 "is always true"
+            return 4;
+        }
+        return 0;
+    }
+
+    public function runAll(): int
+    {
+        $own = [self::class, 'run'];
+        $late = [static::class, 'run'];
+        if (is_callable($own)) { // want P2402 "is always true"
+            return 1;
+        }
+        if (is_callable($late)) {
+            return 2;
+        }
+        return 0;
+    }
+}
+
+class Model
+{
+    use Boots;
+
+    public static function boot(): void
+    {
+    }
+
+    public static function make(): int
+    {
+        return 1;
+    }
+
+    public function run(): void
+    {
+    }
+}
+
+final class Record
+{
+    use Boots;
+
+    public static function boot(): void
+    {
+    }
+
+    public static function make(): int
+    {
+        return 2;
+    }
+
+    public function run(): void
+    {
+    }
+}
+
+trait SomeBoot
+{
+    public static function bootAll(): int
+    {
+        $late = [static::class, 'boot'];
+        if (is_callable($late)) {
+            return 1;
+        }
+        return 0;
+    }
+}
+
+final class Booted
+{
+    use SomeBoot;
+
+    public static function boot(): void
+    {
+    }
+}
+
+final class Unbooted
+{
+    use SomeBoot;
+}
+
+trait NoUsers
+{
+    public static function make(): int
+    {
+        return 1;
+    }
+
+    public static function made(): int
+    {
+        $own = [self::class, 'make'];
+        if (is_callable($own)) {
+            return 1;
+        }
+        return 0;
+    }
+}
