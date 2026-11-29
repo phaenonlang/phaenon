@@ -176,6 +176,16 @@ func TestPHPStanParity(t *testing.T) {
 		// which the checker reads as a non-empty-string, where PHPStan
 		// refuses it: '0' names no function.
 		"is-callable.phn": {"function.impossibleType": {498, 808, 847, 910, 929}, "function.alreadyNarrowedType": {850, 883}, "argument.type": {635}},
+		// settype($zs, 'array') of what json_decode() gave, found truthy:
+		// PHPStan's settype() extension types the value by the @var tag,
+		// a list, and calls the test after it always true. That is true
+		// where $associative is true, as here, since json_decode() returns
+		// no object then, and untrue where it is not, a truthy object made
+		// an empty array; the checker knows nothing of json_decode()'s
+		// return by its arguments, and keeps what a test found through
+		// settype() only where PHP's type of the value keeps it
+		// (settypeKeeps).
+		"truthiness-of-a-documented-type.phn": {"ternary.alwaysTrue": {986}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
@@ -577,6 +587,11 @@ var checkerAlone = map[string][]struct {
 	"untouched.phn": {
 		{P2402, []int{197}, notToldApartYet, "is_float() on a power to -1, a float always; PHPStan has a benevolent (float|int) there and says nothing"},
 		{P2301, []int{271, 272}, notToldApartYet, "`**` on a string parameter named twice, where PHPStan learns nothing between the two: the price of proving by the only occurrence"},
+	},
+	"steps.phn": {
+		{P2202, []int{117, 127}, falseFinding, "a ranged int stepped is a plain int, as the checker computes with no range: PHPStan has int<1, max> for " +
+			"non-negative-int stepped, null or not, and the return passes"},
+		{P2201, []int{137}, falseFinding, "the same, written into a property documented non-negative-int|null"},
 	},
 	"string-steps.phn": {
 		{P2301, []int{82}, notToldApartYet, "the step of a key of array<array-key, int>, an int|string here and a benevolent (int|string) to PHPStan: a foreach's key is no value both read alike"},
