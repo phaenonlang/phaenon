@@ -526,17 +526,17 @@ func (p *Program) IsInvokable(name string) bool {
 }
 
 // HasMethod implements types.Hierarchy.
-func (p *Program) HasMethod(class, name string) (has, static bool) {
+func (p *Program) HasMethod(class, name string) (has, static, abstract bool) {
 	c := p.Class(class)
 	if c == nil {
-		return false, false
+		return false, false, false
 	}
 	c.Signature()
 	m := c.FindMethod(name)
 	if m == nil {
-		return false, false
+		return false, false, false
 	}
-	return true, m.Static
+	return true, m.Static, m.Abstract
 }
 
 // IsInterface implements types.Hierarchy.

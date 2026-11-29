@@ -54,9 +54,10 @@ type Hierarchy interface {
 	IsInvokable(name string) bool
 	// HasMethod reports whether a class declares or inherits a method of
 	// the name (case-insensitively, a @method tag included), and whether
-	// that method is static. has is false for a class that is not known,
-	// which Exists tells apart.
-	HasMethod(class, name string) (has, static bool)
+	// that method is static and whether it is abstract (an interface's
+	// included). has is false for a class that is not known, which Exists
+	// tells apart.
+	HasMethod(class, name string) (has, static, abstract bool)
 	// IsInterface reports whether the name is an interface's. Two classes
 	// neither of which extends the other share no instance; a class and an
 	// interface it does not implement may, in a subclass.

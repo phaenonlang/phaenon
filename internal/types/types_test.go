@@ -34,8 +34,8 @@ func (h mapHierarchy) IsInvokable(string) bool           { return false }
 func (h mapHierarchy) IsInterface(name string) bool      { return h.iface[strings.ToLower(name)] }
 func (h mapHierarchy) Variances(name string) []Variance  { return h.vars[strings.ToLower(name)] }
 func (h mapHierarchy) IsCallableName(name string) bool   { return false }
-func (h mapHierarchy) HasMethod(string, string) (bool, bool) {
-	return false, false
+func (h mapHierarchy) HasMethod(string, string) (bool, bool, bool) {
+	return false, false, false
 }
 func (h mapHierarchy) PropertyType(class, name string) (Type, bool) {
 	return nil, false

@@ -706,7 +706,7 @@ class Made
     public function made(): int
     {
         $c = [static::class, 'create'];
-        if (is_callable($c)) {
+        if (is_callable($c)) { // want P2402 "is always true"
             return 1;
         }
         return 0;
@@ -774,4 +774,180 @@ function notCallableClassString(string $s): mixed
         return takesCallable($s); // want P2103 "expects callable, class-string given"
     }
     return takesCallable($s);
+}
+
+// The array form of a callable whose first entry is a class's name: a
+// literal, self::class, static::class or a class-string<C>. PHP calls a
+// static method that is not abstract through the name, and one that is
+// not static where it binds the method $this: in a body with $this whose
+// class is the one named or a subclass of it. PHPStan has the second none
+// everywhere, and an abstract method named so a callable. A class-string
+// decides the test only where it is true.
+
+class Base
+{
+    public static function make(): int
+    {
+        return 1;
+    }
+
+    public function inst(): int
+    {
+        return 1;
+    }
+
+    public function fromInstance(): int
+    {
+        $own = [self::class, 'inst'];
+        $late = [static::class, 'inst'];
+        $other = [Open::class, 'm'];
+        $made = [static::class, 'make'];
+        if (is_callable($own)) { // want P2402 "is always true"
+            return 1;
+        }
+        if (is_callable($late)) {
+            return 2;
+        }
+        if (is_callable($other)) { // want P2402 "is always false"
+            return 3;
+        }
+        if (is_callable($made)) { // want P2402 "is always true"
+            return 4;
+        }
+        return 0;
+    }
+
+    public function fromClosures(): int
+    {
+        $bound = function (): bool {
+            $c = [self::class, 'inst'];
+            if (is_callable($c)) { // want P2402 "is always true"
+                return true;
+            }
+            return false;
+        };
+        $unbound = static function (): bool {
+            $c = [self::class, 'inst'];
+            if (is_callable($c)) { // want P2402 "is always false"
+                return true;
+            }
+            return false;
+        };
+        return $bound() || $unbound() ? 1 : 0;
+    }
+
+    public static function fromStatic(bool $b): int
+    {
+        $own = [self::class, 'inst'];
+        $late = [static::class, 'inst'];
+        $either = [self::class, $b ? 'make' : 'inst'];
+        if (is_callable($own)) { // want P2402 "is always false"
+            return 1;
+        }
+        if (is_callable($late)) {
+            return 2;
+        }
+        if (is_callable($either)) {
+            return 3;
+        }
+        return 0;
+    }
+}
+
+abstract class Figure
+{
+    abstract public static function build(): int;
+
+    abstract public function area(): int;
+
+    public function fromInstance(): int
+    {
+        $byName = [self::class, 'build'];
+        $late = [static::class, 'build'];
+        $area = [self::class, 'area'];
+        if (is_callable($byName)) { // want P2402 "is always false"
+            return 1;
+        }
+        if (is_callable($late)) { // want P2402 "is always true"
+            return 2;
+        }
+        if (is_callable($area)) { // want P2402 "is always false"
+            return 3;
+        }
+        return 0;
+    }
+
+    public static function fromStatic(): int
+    {
+        $late = [static::class, 'build'];
+        if (is_callable($late)) {
+            return 1;
+        }
+        return 0;
+    }
+}
+
+final class StaticMagic
+{
+    /** @param array<mixed> $args */
+    public static function __callStatic(string $name, array $args): mixed
+    {
+        return null;
+    }
+}
+
+final class NamedMagic
+{
+    /** @param array<mixed> $args */
+    public function __call(string $name, array $args): mixed
+    {
+        return null;
+    }
+
+    public function fromInstance(): int
+    {
+        $c = [self::class, 'anything'];
+        if (is_callable($c)) {
+            return 1;
+        }
+        return 0;
+    }
+
+    public static function fromStatic(): int
+    {
+        $c = [self::class, 'anything'];
+        if (is_callable($c)) { // want P2402 "is always false"
+            return 1;
+        }
+        return 0;
+    }
+}
+
+function staticMagic(): int
+{
+    $c = [StaticMagic::class, 'anything'];
+    if (is_callable($c)) {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * @param class-string<Row> $row
+ * @param class-string $any
+ */
+function classStrings(string $row, string $any): int
+{
+    if (is_callable([$row, 'make'])) {
+        return 1;
+    }
+    $byRow = [$row, 'm'];
+    if (is_callable($byRow)) {
+        return 2;
+    }
+    $byAny = [$any, 'make'];
+    if (is_callable($byAny)) {
+        return takesInt($byAny); // want P2103 "expects int, list{class-string, 'make'} given"
+    }
+    return 0;
 }

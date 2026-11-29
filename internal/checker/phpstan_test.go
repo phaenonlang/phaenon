@@ -158,15 +158,24 @@ func TestPHPStanParity(t *testing.T) {
 		// passes (paramout.go).
 		"param-out-inherited.phn": {"paramOut.type": {356}},
 		// is_callable() of [$object, 'name'] where the final class lacks the
-		// method and has __call(): PHP calls __call() for the name, and the
-		// test is true, where PHPStan, which does not count __call(), has it
-		// always false. And is_callable() of [static::class, 'create'],
-		// which PHPStan decides from class-string<static>, where the checker
-		// leaves a class-string uncertain: which class one names is known
-		// from a docblock as a rule. And a callable-string is_string()
-		// proved given for a non-falsy-string, which the checker reads as a
-		// non-empty-string, where PHPStan refuses it: '0' names no function.
-		"is-callable.phn": {"function.impossibleType": {498}, "function.alreadyNarrowedType": {709}, "argument.type": {635}},
+		// method and has __call() (498), and of [Class::class, 'name'] where
+		// it has __callStatic() (929), or __call() in a body with $this
+		// (910): PHP calls them for the name, and the test is true, where
+		// PHPStan, which does not count them, has it always false. Of
+		// [static::class, 'inst'], a method that is not static, in a body
+		// with $this (808): PHP binds it $this where static is the body's
+		// class and not a subclass, where PHPStan has it always false. Of a
+		// static method by static::class that is abstract on the class, in
+		// a static body (883), which PHP cannot call where static is that
+		// class, and of a name that is either a static method or one that
+		// is not (850), where PHPStan has both always true. And of
+		// [static::class, 'inst'] in a static body (847), always false in
+		// PHPStan too, which the checker leaves uncertain: a class-string
+		// decides no test false (callableTarget.method). And a
+		// callable-string is_string() proved given for a non-falsy-string,
+		// which the checker reads as a non-empty-string, where PHPStan
+		// refuses it: '0' names no function.
+		"is-callable.phn": {"function.impossibleType": {498, 808, 847, 910, 929}, "function.alreadyNarrowedType": {850, 883}, "argument.type": {635}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists

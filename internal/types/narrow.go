@@ -300,19 +300,50 @@ const (
 	certainly
 )
 
+// CalledFrom is h for a test of a callable made in a body that runs in the
+// scope of class, with $this where hasThis is set; class is empty where
+// the scope is not known, as in a trait's body. A method that is not
+// static, named by a class's name, is a callable only where PHP binds it
+// $this: where the body has $this and its scope is the class named or a
+// subclass of it (zend_is_callable_check_class()). And __call() answers a
+// method the class lacks, named so, where $this is an object of the
+// class. A comparison's own modes (acceptingBenevolent, phpstanShapes) are
+// made around h, never inside it.
+func CalledFrom(h Hierarchy, class string, hasThis bool) Hierarchy {
+	return callingScope{Hierarchy: h, class: class, hasThis: hasThis}
+}
+
+type callingScope struct {
+	Hierarchy
+	class   string
+	hasThis bool
+}
+
+// scopeOf is the scope CalledFrom gave h, ok false where it gave none.
+func scopeOf(h Hierarchy) (scope callingScope, ok bool) {
+	for {
+		switch v := h.(type) {
+		case callingScope:
+			return v, true
+		case acceptingBenevolent:
+			h = v.Hierarchy
+		case phpstanShapes:
+			h = v.Hierarchy
+		default:
+			return callingScope{}, false
+		}
+	}
+}
+
 // callableShape is what is known of the shape s as a callable, read as
-// PHPStan's ConstantArrayType::isCallable() reads it. A shape whose keys
-// callableShapeForm refuses is none. Where the method is named by literals
-// and the first entry is an object of one class, or a class's name, each
-// method is looked up: one the class has makes s a callable, but for a
-// method that is not static named with the class's name, which counts for
-// nothing; one a final class lacks counts against it, a class a docblock
-// marks @final included, as ObjectType::hasMethod() reads it, and one a
-// class that is not final lacks leaves it uncertain. With nothing counted for it, s is
-// none. An optional entry or an unsealed shape leaves s uncertain at best,
-// and so does a first entry or a method of any other type. A class with
-// __call() (__callStatic() for a name) may answer any method: PHPStan
-// counts it against, though PHP calls it, and here it leaves s uncertain.
+// PHPStan's ConstantArrayType::isCallable() reads it but where PHP says
+// otherwise. A shape whose keys callableShapeForm refuses is none. Where
+// the method is named by literals and the first entry is an object of one
+// class, or a name of one, a literal or a class-string<C>, each method is
+// looked up (callableTarget.method): s is a callable where each is one,
+// none where none is, and uncertain otherwise, as a union of the arrays
+// is. An optional entry or an unsealed shape leaves s uncertain at best,
+// and so does a first entry or a method of any other type.
 func callableShape(s Shape, h Hierarchy) certainty {
 	if s.Callable {
 		return certainly
@@ -339,76 +370,154 @@ func callableShape(s Shape, h Hierarchy) certainty {
 		}
 		names = append(names, lit.V)
 	}
-	class, byName, ok := callableClass(first)
-	if !ok || h == nil || !h.Exists(class) {
+	target, ok := callableClass(first)
+	if !ok || h == nil || !h.Exists(target.class) {
 		return perhaps
 	}
-	magic := "__call"
-	if byName {
-		magic = "__callStatic"
-	}
-	result, counted, missing := certainly, false, false
+	all, none := true, true
 	for _, name := range names {
-		has, static := h.HasMethod(class, name)
-		// A Closure is invoked through __invoke(), which its stub leaves
-		// out as PHP's own class does.
-		has = has || strings.EqualFold(class, "Closure") && strings.EqualFold(name, "__invoke")
-		found := certainly
-		switch {
-		case has && byName && !static:
-			continue
-		case has:
-		case !h.IsFinal(class):
-			found = perhaps
+		switch target.method(name, h) {
+		case certainly:
+			none = false
+		case perhaps:
+			all, none = false, false
 		default:
-			if answers, _ := h.HasMethod(class, magic); !answers {
-				missing = true
-				continue
-			}
-			found = perhaps
+			all = false
 		}
-		if uncertain {
-			found = perhaps
-		}
-		counted = true
-		result = min(result, found)
 	}
-	if !counted {
+	switch {
+	case none:
 		return certainlyNot
+	case all && !uncertain:
+		return certainly
 	}
-	if missing {
-		result = min(result, perhaps)
-	}
-	return result
+	return perhaps
 }
 
-// callableClass is the class of the first entry of a callable's array form:
-// an object's, or the one a literal names, byName then. A class-string is
-// left uncertain, where PHPStan decides `[static::class, 'create']` to be
-// a callable: which class a class-string names is known from a docblock as
-// a rule, and the checker does not take the docblock as certain.
-func callableClass(t Type) (class string, byName, ok bool) {
+// callableTarget is the first entry of a callable's array form: an object
+// of class, or a name of it, byName then. A name is exact where it is the
+// class's own, a literal or self::class, and not a class-string<C>, which
+// may name a subclass; late is class-string<static>, which in a body with
+// $this names the class of an object, never an abstract one.
+type callableTarget struct {
+	class               string
+	byName, exact, late bool
+}
+
+// method is what is known of the target's method name as a callable.
+//
+//   - One the class has is a callable on an object. By a name it is one
+//     where it is static and not abstract; an abstract one is none by the
+//     class's own name, as PHP cannot call it, where PHPStan, which does
+//     not ask, has it a callable; and a callable by static's name in a
+//     body with $this. One that is not static is one by a name where PHP
+//     binds it $this (CalledFrom), where PHPStan has it none: none in a
+//     body without $this, one by the name of the body's class or of a
+//     class it extends, and uncertain by a class-string that may name a
+//     subclass or where the scope is not known.
+//   - One the class lacks leaves it uncertain where a subclass may have it,
+//     the class not being final, and where __callStatic() may answer it
+//     for a name, or __call() for an object or for a name where the body
+//     may have $this: PHPStan does not count either, though PHP calls
+//     them. It is none otherwise, a class final by its docblock included,
+//     as PHPStan's ObjectType::hasMethod() reads @final.
+//
+// By a class-string it is never none, only uncertain: a class-string<C>
+// comes from a docblock as a rule, which PHPStan does not take as certain,
+// while an array built of it has no native type here (nativeOf), so that
+// a test found false from it would be a finding PHPStan does not make.
+// Where it is a callable, PHPStan takes the array for one as well.
+func (t callableTarget) method(name string, h Hierarchy) certainty {
+	found := t.found(name, h)
+	if found == certainlyNot && t.byName && !t.exact {
+		return perhaps
+	}
+	return found
+}
+
+// found is method as PHP answers it, a class-string's none included.
+func (t callableTarget) found(name string, h Hierarchy) certainty {
+	has, static, abstract := h.HasMethod(t.class, name)
+	// A Closure is invoked through __invoke(), which its stub leaves out as
+	// PHP's own class does.
+	has = has || strings.EqualFold(t.class, "Closure") && strings.EqualFold(name, "__invoke")
+	scope, known := scopeOf(h)
+	mayHaveThis := !known || scope.hasThis
+	switch {
+	case has && !t.byName:
+		return certainly
+	case has && static && !abstract:
+		return certainly
+	case has && static:
+		switch {
+		case t.exact:
+			return certainlyNot
+		case t.late && known && scope.hasThis:
+			return certainly
+		}
+		return perhaps
+	case has:
+		switch {
+		case !mayHaveThis || t.exact && abstract:
+			return certainlyNot
+		case abstract || !known || scope.class == "":
+			return perhaps
+		case !h.IsSubclassOf(scope.class, t.class):
+			return certainlyNot
+		case t.exact || h.IsFinalByKeyword(t.class):
+			return certainly
+		}
+		return perhaps
+	case !h.IsFinal(t.class):
+		return perhaps
+	}
+	if answers, _, _ := h.HasMethod(t.class, "__call"); answers && (!t.byName || mayHaveThis) {
+		return perhaps
+	}
+	if answers, _, _ := h.HasMethod(t.class, "__callStatic"); answers && t.byName {
+		return perhaps
+	}
+	return certainlyNot
+}
+
+// callableClass is the first entry of a callable's array form read as a
+// target: an object's class, or the class a literal or a class-string
+// names.
+func callableClass(t Type) (target callableTarget, ok bool) {
 	switch t := t.(type) {
 	case Class:
-		return t.Name, false, true
+		return callableTarget{class: t.Name}, true
 	case Static:
 		if t.Of != nil {
-			return t.Of.Name, false, true
+			return callableTarget{class: t.Of.Name}, true
 		}
 	case This:
 		if t.Of != nil {
-			return t.Of.Name, false, true
+			return callableTarget{class: t.Of.Name}, true
 		}
 	case EnumCase:
-		return t.Class, false, true
+		return callableTarget{class: t.Class}, true
 	case StringLit:
-		return t.V, true, true
+		return callableTarget{class: t.V, byName: true, exact: true}, true
+	case ClassString:
+		switch of := t.Of.(type) {
+		case Class:
+			return callableTarget{class: of.Name, byName: true}, true
+		case Static:
+			if of.Of != nil {
+				return callableTarget{class: of.Of.Name, byName: true, late: true}, true
+			}
+		case This:
+			if of.Of != nil {
+				return callableTarget{class: of.Of.Name, byName: true, late: true}, true
+			}
+		}
 	case Callable:
 		if t.Closure {
-			return "Closure", false, true
+			return callableTarget{class: "Closure"}, true
 		}
 	}
-	return "", false, false
+	return callableTarget{}, false
 }
 
 // takenForCallable reports a shape that fits target only by being taken

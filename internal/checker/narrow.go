@@ -1913,13 +1913,14 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	x.call(e, env, nil)
 	x.condValueType = types.TBool
 	at := x.pathType(arg, env)
+	h := x.calledFrom()
 	then, els = env.clone(), env.clone()
 	var nthen, nels types.Type
 	if nold := x.nativeVar(arg, env); nold != nil {
-		nthen, nels = types.Intersect(nold, target, x.p()), x.subtract(nold, target, x.p())
+		nthen, nels = types.Intersect(nold, target, h), x.subtract(nold, target, h)
 	}
-	atElse := x.subtract(at, target, x.p())
-	x.narrowPathNative(then, arg, types.Intersect(at, target, x.p()), nthen, true)
+	atElse := x.subtract(at, target, h)
+	x.narrowPathNative(then, arg, types.Intersect(at, target, h), nthen, true)
 	x.narrowPathNative(els, arg, atElse, nels, false)
 	if isNullType(target) {
 		// Where is_null() fails the value is not null. Other predicates are
@@ -1944,19 +1945,32 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 			inline = p.Expr
 		}
 		_, literal := inline.(*ast.ArrayLit)
-		if _, isNever := types.Intersect(at, target, x.p()).(types.Never); isNever {
+		if _, isNever := types.Intersect(at, target, h).(types.Never); isNever {
 			x.condValueType = types.TFalse
-			if _, never := types.Intersect(nt, target, x.p()).(types.Never); never && !types.IsMixed(nt) && !held {
+			if _, never := types.Intersect(nt, target, h).(types.Never); never && !types.IsMixed(nt) && !held {
 				x.report(e.S, P2402, "%s() on %s is always false", name, x.typeName(at))
 			}
-		} else if types.IsSubtype(at, target, x.p()) && isNeverType(atElse) && !isParamType(at) {
+		} else if types.IsSubtype(at, target, h) && isNeverType(atElse) && !isParamType(at) {
 			x.condValueType = types.TTrue
-			if !types.IsMixed(nt) && types.IsSubtype(nt, target, x.p()) && isNeverType(x.subtract(nt, target, x.p())) && !held && !(literal && name == "is_callable") {
+			if !types.IsMixed(nt) && types.IsSubtype(nt, target, h) && isNeverType(x.subtract(nt, target, h)) && !held && !(literal && name == "is_callable") {
 				x.report(e.S, P2402, "%s() on %s is always true", name, x.typeName(at))
 			}
 		}
 	}
 	return then, els, true
+}
+
+// calledFrom is the program as a test of a callable made in this body
+// sees it: with the class whose scope the body runs in and whether it has
+// $this (types.CalledFrom). A trait's body runs in its users' scopes, and
+// an anonymous class is asked of the hierarchy by no name: the scope is
+// not known in either.
+func (x *fnCtx) calledFrom() types.Hierarchy {
+	class := ""
+	if c := x.class; c != nil && c.Kind != ast.KindTrait && !c.Anonymous {
+		class = c.Name
+	}
+	return types.CalledFrom(x.p(), class, !x.static)
 }
 
 // subtract is types.Subtract with enums expanded into their cases first, so
