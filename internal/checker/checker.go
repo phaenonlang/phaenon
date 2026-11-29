@@ -973,6 +973,14 @@ type fnCtx struct {
 	// loopCond is set while a loop condition is evaluated: `while (true)`
 	// is idiomatic there and not an always-true finding.
 	loopCond bool
+	// lastCond is set while the last condition of an if/elseif chain is
+	// read, the last elseif with no else or one that only throws: 1, or -1
+	// under a `!`, while the expression read is the whole condition, 0
+	// inside it or anywhere else. Its always-true outcome is not reported,
+	// as PHPStan does not report it (LastConditionVisitor,
+	// reportAlwaysTrueInLastCondition off): the chain's last test is the
+	// one a reader writes out for the case left.
+	lastCond int
 	// testedNames are the names an `is` or `as` being checked tests its
 	// operand against, where a bare `list` is list<mixed> (testType).
 	testedNames map[*ast.NamedType]bool
@@ -999,6 +1007,9 @@ type fnCtx struct {
 	// decided counts the tests reported as always true or always false,
 	// so that cond can mark the branch such a test leaves unreachable.
 	decided int
+	// refExitsPHP is refExits as PHP types the parameter at the exits,
+	// its native type where a docblock refines it (walkedArrayPHP).
+	refExitsPHP map[*ast.Closure]types.Type
 	// neverEnvs collects, while trackNever is set, the state at every
 	// statement of type never in a closure whose first parameter is taken
 	// by reference: an exit PHPStan gathers for array_walk() as a return.
@@ -1485,9 +1496,9 @@ func (c *Checker) constType(k *program.Constant) types.Type {
 // as PHPStan writes one: `(int|float)`.
 func (x *fnCtx) typeName(t types.Type) string {
 	if types.IsBenevolent(t) {
-		return "(" + types.Print(t) + ")"
+		return "(" + types.Describe(t) + ")"
 	}
-	return types.Print(t)
+	return types.Describe(t)
 }
 
 // declaredReturn returns the return type to check against, nil when none.
