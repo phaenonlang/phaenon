@@ -891,7 +891,7 @@ func (x *fnCtx) pregCallbackMatches(sig *signature, args *ast.ArgList, env *stat
 	}
 	match = types.Shape{List: true, Entries: []types.ShapeEntry{{IsInt: true, IntKey: 0, Type: match}, {IsInt: true, IntKey: 1, Type: types.TInt}}}
 	var matches types.Type = types.Array{Key: types.TArrayKey, Value: match}
-	if unnamedGroups(pattern.Value, patternType) {
+	if unnamedGroups(patternType) {
 		matches = types.Array{Key: types.TInt, Value: match, List: true}
 	}
 	declared.Params = []types.CallableParam{{Type: matches}}
