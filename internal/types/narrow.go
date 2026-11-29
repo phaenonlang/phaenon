@@ -195,11 +195,11 @@ var CallableArray Type = Shape{List: true, Callable: true, Entries: []ShapeEntry
 //   - A string is a callable-string, the name of a function or of a static
 //     method, which is never empty and never numeric: PHPStan has no
 //     numeric callable-string, and no function's name is a number.
-//   - A class-string stays one, which a class's name that is also a
-//     function's is. PHPStan has the intersection with callable; the
-//     lattice intersects objects alone (design/checker.md §3.1), so a
-//     class-string the test found callable is not taken where a callable
-//     is expected, a finding PHPStan does not make.
+//   - A class-string stays one, marked callable (ClassString.Callable):
+//     the name of a class that is a function's name too, PHPStan's
+//     callable&class-string. A class with __invoke() makes its name no
+//     callable; PHP calls a string as a function's name or as
+//     'Class::method', which no class's name is.
 //   - array<K, V> is the array form, [class-or-object, method], each entry
 //     V met with what it holds; none where V holds no string to name the
 //     method, as PHPStan has it (ArrayType::isCallable() asks V alone, not
@@ -230,8 +230,11 @@ func callableForm(t Type, c Callable) (Type, bool) {
 		return callableShapeForm(t), true
 	case Iterable:
 		return MakeUnion(callableArrayOf(t.Value), Intersection{[]Type{traversableOf(t), c}}), true
+	case ClassString:
+		t.Callable = true
+		return t, true
 	}
-	return t, true // a class-string
+	return t, true
 }
 
 // callableArrayOf is the array form of a callable whose entries are values

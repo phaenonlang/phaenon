@@ -139,8 +139,8 @@ func TestSubtype(t *testing.T) {
 		{Int{0, 10}, MakeUnion(Int{0, 5}, Int{6, 10})},
 		{StringLit{"a"}, String{NonEmpty: true}},
 		{StringLit{"User"}, ClassString{}},
-		{StringLit{"Admin"}, ClassString{NewClass("User")}},
-		{ClassString{NewClass("Admin")}, ClassString{NewClass("User")}},
+		{StringLit{"Admin"}, ClassString{Of: NewClass("User")}},
+		{ClassString{Of: NewClass("Admin")}, ClassString{Of: NewClass("User")}},
 		{ClassString{}, TString},
 		{NewClass("Admin"), NewClass("User")},
 		{NewClass("Admin"), NewClass("Entity")},
@@ -168,7 +168,7 @@ func TestSubtype(t *testing.T) {
 		{TBool, TTrue},
 		{StringLit{""}, String{NonEmpty: true}},
 		{StringLit{"Nope"}, ClassString{}},
-		{StringLit{"User"}, ClassString{NewClass("Admin")}},
+		{StringLit{"User"}, ClassString{Of: NewClass("Admin")}},
 		{TString, ClassString{}},
 		{NewClass("User"), NewClass("Admin")},
 		{NewClass("Entity"), NewClass("JsonSerializable")},
@@ -356,7 +356,13 @@ func TestCallableMeet(t *testing.T) {
 		{Intersect(String{Lowercase: true}, TCallable, testH), "callable-string"},
 		{Intersect(String{Numeric: true}, TCallable, testH), "never"},
 		{Intersect(TString, TClosure, testH), "never"},
-		{Intersect(ClassString{}, TCallable, testH), "class-string"},
+		{Intersect(ClassString{}, TCallable, testH), "callable&class-string"},
+		{Intersect(ClassString{Of: NewClass("Foo")}, TCallable, testH), "callable&class-string<Foo>"},
+		{Subtract(ClassString{}, TCallable, testH), "class-string"},
+		{Subtract(ClassString{Callable: true}, TCallable, testH), "never"},
+		{MakeUnion(ClassString{Callable: true}, TCallable), "callable"},
+		{MakeUnion(ClassString{}, ClassString{Callable: true}), "class-string"},
+		{MakeUnion(ClassString{Callable: true}, TInt), "int|(callable&class-string)"},
 		{Intersect(MakeUnion(TInt, TString), TCallable, testH), "callable-string"},
 		{Intersect(TArray, TCallable, testH), "list{string|object, string}"},
 		{Intersect(Array{Key: TInt, Value: TString, List: true}, TCallable, testH), "list{string, string}"},
@@ -383,6 +389,16 @@ func TestCallableMeet(t *testing.T) {
 	}
 	if IsSubtype(String{Callable: true}, TClosure, testH) || IsSubtype(CallableArray, TClosure, testH) {
 		t.Error("a callable's string or array form is taken for a Closure")
+	}
+	found := ClassString{Callable: true}
+	if !IsSubtype(found, Callable{HasSig: true, Return: TString}, testH) || !IsSubtype(found, String{Callable: true}, testH) ||
+		!IsSubtype(found, ClassString{}, testH) || IsSubtype(found, TClosure, testH) {
+		t.Error("a class-string is_callable() found callable is not taken for a callable or a callable-string, " +
+			"or not for a class-string, or is taken for a Closure")
+	}
+	if IsSubtype(ClassString{}, TCallable, testH) || IsSubtype(ClassString{}, String{Callable: true}, testH) ||
+		IsSubtype(ClassString{}, found, testH) {
+		t.Error("a class-string no test proved callable is taken for a callable or a callable-string")
 	}
 	declared, proved := String{Callable: true}, String{Callable: true, NonEmpty: true}
 	if IsSubtype(declared, String{NonEmpty: true}, testH) || !IsSubtype(proved, String{NonEmpty: true}, testH) {

@@ -444,7 +444,7 @@ func subtype(a, b Type, h Hierarchy, depth int) bool {
 			if h == nil {
 				return b.Of == nil
 			}
-			if !h.Exists(a.V) {
+			if !h.Exists(a.V) || b.Callable && !h.IsCallableName(a.V) {
 				return false
 			}
 			if b.Of == nil {
@@ -466,8 +466,16 @@ func subtype(a, b Type, h Hierarchy, depth int) bool {
 	case ClassString:
 		switch b := b.(type) {
 		case String:
-			return !b.Numeric && !b.Lowercase
+			// A class's name is a callable-string only where is_callable()
+			// found it one: a class with __invoke() makes its name none.
+			return !b.Numeric && !b.Lowercase && (!b.Callable || a.Callable)
+		case Callable:
+			// As a callable-string, for any signature.
+			return a.Callable && !b.Closure
 		case ClassString:
+			if b.Callable && !a.Callable {
+				return false
+			}
 			if b.Of == nil {
 				return true
 			}

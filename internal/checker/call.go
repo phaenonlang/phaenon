@@ -1277,7 +1277,7 @@ func (x *fnCtx) dynamicCall(e *ast.Call, env *state, expected types.Type) types.
 				}
 			}
 			switch m.(type) {
-			case types.String, types.StringLit, types.Shape:
+			case types.String, types.StringLit, types.ClassString, types.Shape:
 				if types.IsSubtype(m, types.TCallable, x.p()) {
 					return types.TClosure
 				}

@@ -163,8 +163,8 @@ function classString(string $s): mixed
 {
     if (is_callable($s)) {
         takesClassString($s);
-        takesInt($s); // want P2103 "expects int, class-string given"
-        return takesCallable($s); // want P2103 "expects callable, class-string given"
+        takesInt($s); // want P2103 "expects int, callable&class-string given"
+        return takesCallable($s);
     }
     return null;
 }
@@ -711,4 +711,67 @@ class Made
         }
         return 0;
     }
+}
+
+// A class-string is_callable() found callable names a function as well,
+// PHPStan's callable&class-string: it is taken where a callable of any
+// signature or a callable-string is expected, and one the test did not
+// prove is neither. A class with __invoke() makes its name no callable.
+
+/** @param callable-string $s */
+function takesCallableString(string $s): string
+{
+    return $s;
+}
+
+/**
+ * @param class-string $s
+ * @param list<int> $xs
+ */
+function provedClassString(string $s, array $xs): object
+{
+    if (is_callable($s)) {
+        takesSignature($s);
+        takesCallableString($s);
+        takesClassString($s);
+        takesNonFalsy($s);
+        call_user_func($s);
+        array_map($s, $xs);
+        takesClosure($s(...));
+        takesInt($s(...)); // want P2103 "expects int, Closure given"
+        return new $s();
+    }
+    takesCallableString($s); // want P2103 "expects callable-string, class-string given"
+    takesCallable($s); // want P2103 "expects callable, class-string given"
+    return new $s();
+}
+
+/** @param class-string<Row>|int $s */
+function classStringOrInt(string|int $s): mixed
+{
+    if (is_callable($s)) {
+        takesInt($s); // want P2103 "expects int, callable&class-string<App\IsCallable\Row> given"
+        return takesCallable($s);
+    }
+    return null;
+}
+
+/** @param class-string $s */
+function joinedWithCallable(string $s, callable $c, bool $b): mixed
+{
+    if (is_callable($s)) {
+        $x = $b ? $s : $c;
+        takesInt($x); // want P2103 "expects int, callable given"
+        return takesCallable($x);
+    }
+    return null;
+}
+
+/** @param class-string $s */
+function notCallableClassString(string $s): mixed
+{
+    if (!is_callable($s)) {
+        return takesCallable($s); // want P2103 "expects callable, class-string given"
+    }
+    return takesCallable($s);
 }

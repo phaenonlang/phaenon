@@ -521,8 +521,6 @@ var checkerAlone = map[string][]struct {
 			"Generator returned\" whatever the values; PHPStan passes the Generator a call of a closure gives"},
 	},
 	"is-callable.phn": {
-		{P2103, []int{167}, notToldApartYet, "a class-string is_callable() found callable, given for a callable: PHPStan has " +
-			"callable&class-string there, and the lattice, which intersects objects alone, keeps the class-string"},
 		{P2103, []int{629}, notToldApartYet, "a callable-string a docblock declares, given for a non-empty-string: PHPStan takes it, " +
 			"and the lattice holds no non-emptiness of a callable-string it was not shown, so that the docblock decides no comparison"},
 	},

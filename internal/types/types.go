@@ -119,7 +119,14 @@ type (
 	}
 	StringLit struct{ V string }
 	// ClassString is class-string<Of>; Of == nil is any class-string.
-	ClassString struct{ Of Type }
+	// Callable is PHPStan's callable&class-string, what is_callable()
+	// leaves of one: the name of a class that is a function's name too.
+	// A class's name is never empty, so the test proves no more of it
+	// than that, and no docblock declares it.
+	ClassString struct {
+		Of       Type
+		Callable bool
+	}
 	// Array is array<Key, Value>; List forces integer keys 0..n-1.
 	Array struct {
 		Key, Value Type
@@ -345,7 +352,7 @@ func Equal(a, b Type) bool {
 		return ok && a == b
 	case ClassString:
 		b, ok := b.(ClassString)
-		return ok && equalOrNil(a.Of, b.Of)
+		return ok && a.Callable == b.Callable && equalOrNil(a.Of, b.Of)
 	case Array:
 		b, ok := b.(Array)
 		return ok && a.List == b.List && a.NonEmpty == b.NonEmpty && Equal(a.Key, b.Key) && Equal(a.Value, b.Value)
@@ -769,7 +776,7 @@ func absorbs(o, m Type) bool {
 		case String:
 			return stringRefines(m, o)
 		case ClassString:
-			return !o.Numeric && !o.Lowercase
+			return !o.Numeric && !o.Lowercase && (!o.Callable || m.Callable)
 		}
 	case Object:
 		switch m.(type) {
@@ -829,6 +836,8 @@ func absorbs(o, m Type) bool {
 			switch m := m.(type) {
 			case String:
 				return m.Callable
+			case ClassString:
+				return m.Callable
 			case Shape:
 				return m.Callable
 			}
@@ -843,7 +852,7 @@ func absorbs(o, m Type) bool {
 			return structuralSub(m.Key, o.Key) && structuralSub(m.Value, o.Value)
 		}
 	case ClassString:
-		if _, ok := m.(ClassString); ok && o.Of == nil {
+		if m, ok := m.(ClassString); ok && o.Of == nil && (!o.Callable || m.Callable) {
 			return true
 		}
 	}
@@ -1184,11 +1193,24 @@ func meet2(a, b Type) Type {
 			}
 			return r
 		case ClassString:
+			b.Callable = b.Callable || a.Callable
 			return b
 		}
 	case ClassString:
-		if _, ok := b.(String); ok {
+		switch b := b.(type) {
+		case String:
+			a.Callable = a.Callable || b.Callable
 			return a
+		case ClassString:
+			// One is_callable() found callable meets another: the meet of
+			// the two classes, found callable.
+			if a.Callable != b.Callable {
+				a.Callable, b.Callable = false, false
+				if r, ok := meet2(a, b).(ClassString); ok {
+					r.Callable = true
+					return r
+				}
+			}
 		}
 	case Int:
 		if b, ok := b.(Int); ok {
@@ -1527,7 +1549,7 @@ func Substitute(t Type, subst map[string]Type) Type {
 		if t.Of == nil {
 			return t
 		}
-		return ClassString{Substitute(t.Of, subst)}
+		return ClassString{Of: Substitute(t.Of, subst), Callable: t.Callable}
 	case Class:
 		if len(t.Args) == 0 {
 			return t
