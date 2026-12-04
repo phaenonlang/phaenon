@@ -2544,6 +2544,9 @@ func (x *fnCtx) binary(e *ast.Binary, env *state, expected types.Type) types.Typ
 // not reported, as PHPStan does not with treatPhpDocTypesAsCertain off,
 // and still decide the result for the flow.
 func (x *fnCtx) disjointComparison(e *ast.Binary, l, r types.Type, env *state) (known bool) {
+	if x.unknownClassName(e.Left) || x.unknownClassName(e.Right) {
+		return false
+	}
 	var apart bool
 	if x.traitTyped(l) || x.traitTyped(r) {
 		if apart = x.traitComparison(l, r); !apart {
