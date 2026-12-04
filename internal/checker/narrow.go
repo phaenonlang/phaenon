@@ -1894,10 +1894,12 @@ func (x *fnCtx) ordering(e *ast.Binary, env *state) (then, els *state) {
 	x.objectNumberComparison(e.Op, lt, rt, e.S)
 	then, els = env.clone(), env.clone()
 	// A range from a docblock (`@param positive-int`) is not certain: PHP
-	// may still pass what the check refuses (checker.md §9).
-	certain := types.Equal(x.nativeOr(e.Left, lt, env), lt) && types.Equal(x.nativeOr(e.Right, rt, env), rt)
-	if li, ok := lt.(types.Int); ok && certain {
-		if ri, ok := rt.(types.Int); ok {
+	// may still pass what the check refuses (checker.md §9). What PHP
+	// guarantees of the operands decides, as the native types decide it to
+	// PHPStan: a native int narrowed by a test, or computed from count().
+	nl, nr := x.nativeOr(e.Left, lt, env), x.nativeOr(e.Right, rt, env)
+	if li, ok := nl.(types.Int); ok && intOnly(lt) {
+		if ri, ok := nr.(types.Int); ok && intOnly(rt) {
 			if always, value := orderingOutcome(e.Op, li, ri); always {
 				x.report(e.S, P2402, "comparison between %s and %s is always %v", x.typeName(lt), x.typeName(rt), value)
 				if value {
@@ -2519,13 +2521,15 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	x.call(e, env, nil)
 	x.condValueType = types.TBool
 	at := x.pathType(arg, env)
+	h := x.calledFrom()
 	then, els = env.clone(), env.clone()
 	var nthen, nels types.Type
 	if nold := x.nativeVar(arg, env); nold != nil {
-		nthen, nels = types.Intersect(nold, target, x.p()), x.subtract(nold, target, x.p())
+		nthen, nels = types.Intersect(nold, target, h), x.subtract(nold, target, h)
 	}
-	x.narrowPathNative(then, arg, types.Intersect(at, target, x.p()), nthen, true)
-	x.narrowPathNative(els, arg, x.subtract(at, target, x.p()), nels, false)
+	atElse := x.subtract(at, target, h)
+	x.narrowPathNative(then, arg, types.Intersect(at, target, h), nthen, true)
+	x.narrowPathNative(els, arg, atElse, nels, false)
 	if isNullType(target) {
 		// Where is_null() fails the value is not null. Other predicates are
 		// not exact both ways: is_resource() fails on a closed resource.
@@ -2534,19 +2538,76 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	nt := x.nativeOr(arg, at, env)
 	if !types.IsMixed(at) {
 		held := x.heldExpression(arg, env)
-		if _, isNever := types.Intersect(at, target, x.p()).(types.Never); isNever {
+		// A test is always true where it leaves nothing for its false
+		// branch: a callable's array form that may name no method is taken
+		// where a callable is expected and still leaves itself there. The
+		// array written in the call, `is_callable([$o, 'm'])`, is a test of
+		// the method in PHPStan (method_exists()), which never calls it
+		// always true.
+		inline := arg
+		for {
+			p, ok := inline.(*ast.Paren)
+			if !ok {
+				break
+			}
+			inline = p.Expr
+		}
+		_, literal := inline.(*ast.ArrayLit)
+		if _, isNever := types.Intersect(at, target, h).(types.Never); isNever {
 			x.condValueType = types.TFalse
-			if _, never := types.Intersect(nt, target, x.p()).(types.Never); never && !types.IsMixed(nt) && !held {
+			if _, never := types.Intersect(nt, target, h).(types.Never); never && !types.IsMixed(nt) && !held {
 				x.report(e.S, P2402, "%s() on %s is always false", name, x.typeName(at))
 			}
-		} else if types.IsSubtype(at, target, x.p()) && !isParamType(at) {
+		} else if types.IsSubtype(at, target, h) && isNeverType(atElse) && !isParamType(at) {
 			x.condValueType = types.TTrue
-			if !types.IsMixed(nt) && types.IsSubtype(nt, target, x.p()) && !held {
+			if !types.IsMixed(nt) && types.IsSubtype(nt, target, h) && isNeverType(x.subtract(nt, target, h)) && !held && !(literal && name == "is_callable") {
 				x.report(e.S, P2402, "%s() on %s is always true", name, x.typeName(at))
 			}
 		}
 	}
 	return then, els, true
+}
+
+// calledFrom is the program as a test of a callable made in this body
+// sees it: with the class whose scope the body runs in and whether it has
+// $this (types.CalledFrom). A trait's body runs in the scope of each class
+// that uses it, through another trait too, but for one whose own method
+// replaces the trait's (runsBody), as traitUserConstants reads them
+// (types.CalledFromTrait). An anonymous class is asked of the hierarchy by
+// no name, and its scope is not known.
+func (x *fnCtx) calledFrom() types.Hierarchy {
+	c := x.class
+	switch {
+	case c == nil || c.Anonymous:
+		return types.CalledFrom(x.p(), "", !x.static)
+	case c.Kind == ast.KindTrait:
+		method := x.method
+		for e := x; method == nil && e.enclosing != nil; e = e.enclosing {
+			method = e.enclosing.method
+		}
+		seen := map[string]bool{}
+		var users []string
+		var walk func(t *program.Class)
+		walk = func(t *program.Class) {
+			if seen[strings.ToLower(t.Name)] {
+				return
+			}
+			seen[strings.ToLower(t.Name)] = true
+			for _, u := range x.p().TraitUsers(t.Name) {
+				u.Signature()
+				switch {
+				case method != nil && !runsBody(u, method):
+				case u.Kind == ast.KindTrait:
+					walk(u)
+				default:
+					users = append(users, u.Name)
+				}
+			}
+		}
+		walk(c)
+		return types.CalledFromTrait(x.p(), c.Name, users, !x.static)
+	}
+	return types.CalledFrom(x.p(), c.Name, !x.static)
 }
 
 // subtract is types.Subtract with enums expanded into their cases first, so

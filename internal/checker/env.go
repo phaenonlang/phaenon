@@ -1049,12 +1049,32 @@ func equalOrNil(a, b types.Type) bool {
 
 // widen generalises the variables that changed between prev and e so loop
 // iteration converges: only what moved is widened, and only as far as it
-// moved (PHPStan's MutatingScope::generalizeType).
+// moved (PHPStan's MutatingScope::generalizeType). What PHP guarantees of a
+// variable a docblock refines is generalised alike, as PHPStan generalises
+// the native types beside the others.
 func (e *state) widen(prev *state) {
 	for k, v := range e.vars {
-		if pv, ok := prev.vars[k]; ok && !types.Equal(pv.t, v.t) {
-			e.vars[k] = varInfo{t: generalize(pv.t, v.t, 0), maybe: v.maybe, rewritten: v.rewritten}
+		pv, ok := prev.vars[k]
+		if !ok || types.Equal(pv.t, v.t) && equalOrNil(pv.native, v.native) {
+			continue
 		}
+		w := varInfo{t: generalize(pv.t, v.t, 0), maybe: v.maybe, rewritten: v.rewritten}
+		if types.Equal(pv.t, v.t) {
+			w = v // only PHP's type moved: what a test found of the value stays
+		}
+		if pv.native != nil || v.native != nil {
+			pn, n := pv.native, v.native
+			if pn == nil {
+				pn = pv.t
+			}
+			if n == nil {
+				n = v.t
+			}
+			if w.native = generalize(pn, n, 0); types.Equal(w.native, w.t) {
+				w.native = nil
+			}
+		}
+		e.vars[k] = w
 	}
 	for k, t := range e.paths {
 		if pt, ok := prev.paths[k]; ok && !types.Equal(pt, t) {
@@ -1066,6 +1086,87 @@ func (e *state) widen(prev *state) {
 			e.dropKept(k)
 		}
 	}
+}
+
+// generalizeBack generalises the integers of each variable of e, the back
+// edge of a loop's pass, against prev, the previous pass's back edge as it
+// was generalised: a bound that moved past prev's opens, and the integers
+// prev held stay (PHPStan's loop generalises its back edges so, by
+// MutatingScope::generalizeType). It opens what a comparison of the
+// loop's heads cannot see moving, a back edge that moves below the value
+// the loop starts with: `$t = -$t + 1` and `$g = $g % 7 + 1` are int to
+// PHPStan from the second pass. Where both bounds moved PHPStan keeps the
+// new ones, which may be a pass's range, and the checker makes it int;
+// PHPStan's constants and ranges are generalised apart, which the lattice
+// does not tell, so the checker opens a bound where PHPStan may keep the
+// union. Members other than integers are left to widen.
+func (e *state) generalizeBack(prev *state) {
+	for k, v := range e.vars {
+		pv, ok := prev.vars[k]
+		if !ok {
+			continue
+		}
+		t := openMovedInts(pv.t, v.t)
+		var n types.Type
+		if pv.native != nil || v.native != nil {
+			pn, vn := pv.native, v.native
+			if pn == nil {
+				pn = pv.t
+			}
+			if vn == nil {
+				vn = v.t
+			}
+			if n = openMovedInts(pn, vn); types.Equal(n, t) {
+				n = nil
+			}
+		}
+		if types.Equal(t, v.t) && equalOrNil(n, v.native) {
+			continue
+		}
+		v.t, v.native = t, n
+		e.vars[k] = v
+	}
+}
+
+// openMovedInts is next with its integers generalised against prev's
+// (generalizeBack): next itself where either has none.
+func openMovedInts(prev, next types.Type) types.Type {
+	a, b := splitForGeneralize(prev), splitForGeneralize(next)
+	if len(a.ints) == 0 || len(b.ints) == 0 {
+		return next
+	}
+	plo, phi := a.ints[0].Lo, a.ints[0].Hi
+	for _, m := range a.ints[1:] {
+		plo, phi = min(plo, m.Lo), max(phi, m.Hi)
+	}
+	lower, higher := false, false
+	for _, m := range b.ints {
+		lower = lower || m.Lo < plo
+		higher = higher || m.Hi > phi
+	}
+	var ints []types.Type
+	switch {
+	case lower && higher:
+		ints = []types.Type{types.TInt}
+	case lower:
+		ints = []types.Type{types.Int{Lo: math.MinInt64, Hi: phi}}
+	case higher:
+		ints = []types.Type{types.Int{Lo: plo, Hi: math.MaxInt64}}
+	default:
+		for _, m := range a.ints {
+			ints = append(ints, m)
+		}
+		for _, m := range b.ints {
+			ints = append(ints, m)
+		}
+	}
+	rest := types.Map(next, func(m types.Type) types.Type {
+		if _, ok := m.(types.Int); ok {
+			return types.TNever
+		}
+		return m
+	})
+	return types.MakeUnion(append(ints, rest)...)
 }
 
 type generalizeParts struct {
