@@ -157,6 +157,27 @@ func TestPHPStanParity(t *testing.T) {
 		// holding that one reading to a user's tag reports code PHPStan
 		// passes (paramout.go).
 		"param-out-inherited.phn": {"paramOut.type": {356}},
+		// is_callable() of [static::class, 'inst'], a method that is not
+		// static, in a body with $this (808): PHP binds it $this where static is the body's
+		// class and not a subclass, where PHPStan has it always false. Of a
+		// static method by static::class that is abstract on the class, in
+		// a static body (883), which PHP cannot call where static is that
+		// class, and of a name that is either a static method or one that
+		// is not (850), where PHPStan has both always true. And of
+		// [static::class, 'inst'] in a static body (847), always false in
+		// PHPStan too, which the checker leaves uncertain: a class-string
+		// decides no test false (callableTarget.method). Of
+		// [static::class, 'run'] in a trait's body that is not static
+		// (992), always false in PHPStan in the context of each class that
+		// uses the trait, where PHP binds $this for an object of each, and
+		// not of a subclass of the one that is not final. A trait no class
+		// uses, which PHPStan does not analyse (1061), and in which the
+		// test decides nothing. And a callable-string is_string() proved
+		// given for a non-falsy-string, which the checker reads as a
+		// non-empty-string, where PHPStan refuses it: '0' names no
+		// function.
+		"is-callable.phn": {"function.impossibleType": {808, 847, 992}, "function.alreadyNarrowedType": {850, 883},
+			"argument.type": {635}, "trait.unused": {1061}},
 		// settype($zs, 'array') of what json_decode() gave, found truthy:
 		// PHPStan's settype() extension types the value by the @var tag,
 		// a list, and calls the test after it always true. That is true
@@ -519,6 +540,10 @@ var checkerAlone = map[string][]struct {
 			"not one a closure makes. The return is no place that proves the closure PHPStan reads alike"},
 		{P2202, []int{79}, phpRefuses, "the Generator an arrow function returns, returned from a function declared int: \"Return value must be of type int, " +
 			"Generator returned\" whatever the values; PHPStan passes the Generator a call of a closure gives"},
+	},
+	"is-callable.phn": {
+		{P2103, []int{629}, notToldApartYet, "a callable-string a docblock declares, given for a non-empty-string: PHPStan takes it, " +
+			"and the lattice holds no non-emptiness of a callable-string it was not shown, so that the docblock decides no comparison"},
 	},
 	"generator-return-types.phn": {{P2202, []int{29}, phpRefuses, "a generator declared IteratorAggregate, a Traversable but no supertype of Generator: " +
 		"\"Generator return type must be a supertype of Generator, IteratorAggregate given\" when the file compiles; PHPStan admits any Traversable"}},
