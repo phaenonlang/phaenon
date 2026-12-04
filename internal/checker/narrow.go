@@ -1863,10 +1863,12 @@ func (x *fnCtx) ordering(e *ast.Binary, env *state) (then, els *state) {
 	x.objectNumberComparison(e.Op, lt, rt, e.S)
 	then, els = env.clone(), env.clone()
 	// A range from a docblock (`@param positive-int`) is not certain: PHP
-	// may still pass what the check refuses (checker.md §9).
-	certain := types.Equal(x.nativeOr(e.Left, lt, env), lt) && types.Equal(x.nativeOr(e.Right, rt, env), rt)
-	if li, ok := lt.(types.Int); ok && certain {
-		if ri, ok := rt.(types.Int); ok {
+	// may still pass what the check refuses (checker.md §9). What PHP
+	// guarantees of the operands decides, as the native types decide it to
+	// PHPStan: a native int narrowed by a test, or computed from count().
+	nl, nr := x.nativeOr(e.Left, lt, env), x.nativeOr(e.Right, rt, env)
+	if li, ok := nl.(types.Int); ok && intOnly(lt) {
+		if ri, ok := nr.(types.Int); ok && intOnly(rt) {
 			if always, value := orderingOutcome(e.Op, li, ri); always {
 				x.report(e.S, P2402, "comparison between %s and %s is always %v", x.typeName(lt), x.typeName(rt), value)
 				if value {

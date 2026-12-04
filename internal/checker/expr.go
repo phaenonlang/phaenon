@@ -2113,16 +2113,26 @@ func (x *fnCtx) unary(e *ast.Unary, env *state) types.Type {
 		if isGMP(t) {
 			return t // GMP overloads them
 		}
-		if lit, ok := types.IsIntLit(t); ok && e.Op == token.Kind('-') {
-			if lit == math.MinInt64 {
-				return types.TFloat // -PHP_INT_MIN is past PHP_INT_MAX
+		var res types.Type
+		lit, isInt := types.IsIntLit(t)
+		flit, isFloat := t.(types.FloatLit)
+		switch {
+		case isInt && e.Op == token.Kind('-') && lit == math.MinInt64:
+			res = types.TFloat // -PHP_INT_MIN is past PHP_INT_MAX
+		case isInt && e.Op == token.Kind('-'):
+			res = types.IntLit(-lit)
+		case isFloat && e.Op == token.Kind('-'):
+			res = types.FloatLit{V: -flit.V}
+		default:
+			res = x.arithResult(t, t, e.S, "unary "+string(rune(e.Op)))
+			if types.Equal(res, types.TInt) {
+				if u, ok := unaryRange(e.Op, t); ok {
+					res = u
+				}
 			}
-			return types.IntLit(-lit)
 		}
-		if lit, ok := t.(types.FloatLit); ok && e.Op == token.Kind('-') {
-			return types.FloatLit{V: -lit.V}
-		}
-		return x.arithResult(t, t, e.S, "unary "+string(rune(e.Op)))
+		x.noteArithNative(e, e.Op, e.Expr, t, nil, nil, res, env)
+		return res
 	case token.Kind('~'):
 		t := x.expr(e.Expr, env, nil)
 		if isGMP(t) {
@@ -2291,14 +2301,30 @@ func (x *fnCtx) incDec(e *ast.IncDec, env *state) types.Type {
 	x.assignTo(e.Expr, result, env, e.S)
 	x.outUnchecked = unchecked
 	x.keepComputed(env, e.Expr, result, certain)
-	if types.Equal(php, t) {
+	switch {
+	case !e.Inc && types.IsNullable(php) && !types.IsSubtype(php, types.TNull, nil):
+		// PHP leaves null as it is on a decrement, which the step reports
+		// once, and its type keeps it beside the rest decremented, though
+		// the checker's type drops it (stepType): `?int` decremented is
+		// `int|null` to PHP, and a test of null after it decides nothing.
+		x.writtenPHP(env, e.Expr, x.memberwise(php, func(m types.Type) types.Type {
+			if _, isNull := m.(types.Null); isNull {
+				return m
+			}
+			return x.stepType(m, e)
+		}))
+	case types.Equal(php, t):
 		x.writtenPHP(env, e.Expr, result) // PHP's type is the checker's: the same step
-	} else {
+	default:
 		x.writtenPHP(env, e.Expr, x.memberwise(php, func(m types.Type) types.Type { return x.stepType(m, e) }))
 	}
+	// What PHP guarantees of the expression's value: the operand's after
+	// the step, or before it (intrange.go).
 	if e.Prefix {
+		x.noteStepNative(e, x.guaranteedOf(e.Expr, env), result)
 		return result
 	}
+	x.noteStepNative(e, php, t)
 	return t
 }
 
@@ -2412,6 +2438,12 @@ func (x *fnCtx) stepType(t types.Type, e *ast.IncDec) types.Type {
 			// The null left as it is drops out of the type, as PHPStan
 			// types the decrement of null as -1: the one finding is this.
 			x.report(e.S, P2301, "cannot decrement %s: a decrement of null has no effect, which PHP warns of", x.typeName(t))
+			if holdsRange(result) {
+				// Beside a range PHPStan keeps that -1, its range arithmetic
+				// reading the null as 0: `int<5, max>|null` decremented is
+				// `-1|int<4, max>`, which decides no bound the range's would.
+				result = types.MakeUnion(result, types.IntLit(-1))
+			}
 		}
 	}
 	return result
@@ -2433,7 +2465,7 @@ func (x *fnCtx) binary(e *ast.Binary, env *state, expected types.Type) types.Typ
 	}
 	l := x.expr(e.Left, env, nil)
 	r := x.expr(e.Right, env, nil)
-	x.certainOperands = types.Equal(x.nativeOr(e.Left, l, env), l) && types.Equal(x.nativeOr(e.Right, r, env), r)
+	x.compareNatives = [2]types.Type{x.nativeOr(e.Left, l, env), x.nativeOr(e.Right, r, env)}
 	if e.Op == token.T_IS_IDENTICAL || e.Op == token.T_IS_NOT_IDENTICAL {
 		if !types.IsMixed(l) && !types.IsMixed(r) && !types.Overlaps(l, r, x.p()) {
 			x.disjointComparison(e, l, r, env)
@@ -2443,7 +2475,9 @@ func (x *fnCtx) binary(e *ast.Binary, env *state, expected types.Type) types.Typ
 	x.c.noteArithmetic(e, l, r, x.untouched)
 	x.arith = arithOperands{e.Left, e.Right}
 	defer func() { x.arith = arithOperands{} }()
-	return x.binaryTypes(e.Op, l, r, e)
+	t := x.binaryTypes(e.Op, l, r, e)
+	x.noteArithNative(e, e.Op, e.Left, l, e.Right, r, t, env)
+	return t
 }
 
 // disjointComparison reports a strict comparison of operands whose types
@@ -2697,7 +2731,7 @@ func (x *fnCtx) binaryTypes(op token.Kind, l, r types.Type, e ast.Node) types.Ty
 				return types.TFloat // past the integers, PHP's result is a float
 			}
 		}
-		return pastTheIntegers(op, l, r, x.arithResult(l, r, span, "+"))
+		return rangeResult(op, l, r, pastTheIntegers(op, l, r, x.arithResult(l, r, span, "+")), e)
 	case token.Kind('-'), token.Kind('*'), token.T_POW:
 		if a, ok := types.IsIntLit(l); ok {
 			if b, ok := types.IsIntLit(r); ok {
@@ -2721,7 +2755,7 @@ func (x *fnCtx) binaryTypes(op token.Kind, l, r types.Type, e ast.Node) types.Ty
 		if op == token.T_POW {
 			return x.powerType(l, r, span)
 		}
-		return pastTheIntegers(op, l, r, x.arithResult(l, r, span, opText(op)))
+		return rangeResult(op, l, r, pastTheIntegers(op, l, r, x.arithResult(l, r, span, opText(op))), e)
 	case token.Kind('/'):
 		x.arithResult(l, r, span, "/")
 		ln, _ := asInteger(l)
@@ -2737,6 +2771,9 @@ func (x *fnCtx) binaryTypes(op token.Kind, l, r types.Type, e ast.Node) types.Ty
 		return divisionType(l, r)
 	case token.Kind('%'):
 		x.arithResult(l, r, span, "%")
+		if t, ok := modType(l, r); ok {
+			return t
+		}
 		return types.TInt
 	case token.Kind('&'), token.Kind('|'), token.Kind('^'):
 		// Two strings combine byte by byte: of text, a string; where one
@@ -2800,11 +2837,12 @@ func (x *fnCtx) binaryTypes(op token.Kind, l, r types.Type, e ast.Node) types.Ty
 		return types.TBool
 	case token.Kind('<'), token.Kind('>'), token.T_IS_SMALLER_OR_EQUAL, token.T_IS_GREATER_OR_EQUAL:
 		x.objectNumberComparison(op, l, r, span)
-		if li, ok := l.(types.Int); ok {
-			if ri, ok := r.(types.Int); ok {
-				if always, value := orderingOutcome(op, li, ri); always && x.certainOperands {
-					// `@param positive-int $n` over `int $n`: `$n < 1` is a check
-					// a PHP caller can still fail (checker.md §9).
+		// `@param positive-int $n` over `int $n`: `$n < 1` is a check a PHP
+		// caller can still fail (checker.md §9), so what PHP guarantees of
+		// the operands decides.
+		if li, ok := x.compareNatives[0].(types.Int); ok {
+			if ri, ok := x.compareNatives[1].(types.Int); ok {
+				if always, value := orderingOutcome(op, li, ri); always && intOnly(l) && intOnly(r) {
 					x.report(span, P2402, "comparison between %s and %s is always %v", x.typeName(l), x.typeName(r), value)
 				}
 			}
@@ -3198,8 +3236,9 @@ func powInt(a, b int64) (int64, bool) {
 //     int|float. PHPStan computes bounds where both operands are ranges or
 //     literals, int<0, 5>|float of `int<0, 10> / 2`, an ordinary union; and
 //     a plain int here may be a range to PHPStan, which computes with the
-//     ranges of time(), of `count($xs) - 1`, of a loop's counter, where
-//     the lattice does not. `$i / 2` is benevolent to PHPStan for a plain
+//     ranges of time() and mb_strlen(), where the lattice does not (a
+//     loop's counter and `count($xs) - 1` are ranges to both, intrange.go).
+//     `$i / 2` is benevolent to PHPStan for a plain
 //     int and not for a range: it is ordinary here, which is stricter;
 //   - a benevolent operand keeps the result benevolent beside a literal,
 //     a range, a bool, null or another benevolent union, `($a / $b) / 2`,
@@ -3777,11 +3816,21 @@ func (x *fnCtx) assign(e *ast.Assign, env *state) types.Type {
 		}
 	}
 	switch {
-	case op == token.Kind('/') || op == token.Kind('%'): // whose second typing would throw again
 	case types.Equal(php, cur) && types.Equal(phpValue, vt):
-		x.writtenPHP(env, e.Target, res) // PHP's types are the checker's: the same operation
+		if op != token.Kind('/') && op != token.Kind('%') {
+			x.writtenPHP(env, e.Target, res) // PHP's types are the checker's: the same operation
+		}
+	case op == token.Kind('%'):
+		// Computed without reporting, the division by zero typed once
+		// (intrange.go): `$a %= 3` of a documented int<1, 5> is int<-2, 2>
+		// to PHP.
+		x.writtenPHP(env, e.Target, arithOf(op, php, phpValue))
+	case op == token.Kind('/'): // whose second typing would throw again
 	default:
 		x.writtenPHP(env, e.Target, x.memberwise(php, func(m types.Type) types.Type { return x.binaryTypes(op, m, phpValue, e) }))
+	}
+	if rangeOperator(op) {
+		x.noteStepNative(e, x.guaranteedOf(e.Target, env), res) // the expression's value (intrange.go)
 	}
 	return res
 }

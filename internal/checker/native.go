@@ -195,14 +195,23 @@ func (x *fnCtx) phpType(e ast.Expr, env *state, guaranteed bool) types.Type {
 		// Of a literal's elements, the shape of what PHP guarantees of
 		// each (flow.go).
 		return x.flowOf(e)
+	case *ast.Unary, *ast.IncDec:
+		return x.arithNativeOf(e, guaranteed)
 	case *ast.Assign:
-		// An assignment used as a value is the value assigned.
+		// An assignment used as a value is the value assigned; a compound
+		// one is arithmetic (intrange.go).
+		if e.Op != token.Kind('=') && !e.ByRef {
+			return x.arithNativeOf(e, guaranteed)
+		}
 		if e.Op == token.Kind('=') && !e.ByRef {
 			if _, isPattern := e.Target.(*ast.ArrayLit); !isPattern {
 				return x.phpType(e.Value, env, guaranteed)
 			}
 		}
 	case *ast.Binary:
+		if n := x.arithNativeOf(e, guaranteed); n != nil {
+			return n
+		}
 		if e.Op == token.T_COALESCE {
 			// What PHP guarantees of the left side without null, or of the
 			// right, recorded where the sides were typed (flow.go).

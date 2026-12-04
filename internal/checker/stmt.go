@@ -856,7 +856,7 @@ func (x *fnCtx) fixpoint(entry *state, body func(head *state) (end, exit *state)
 	x.loopDepth++
 	defer func() { x.loopDepth-- }()
 	head := entry.clone()
-	var exit, back *state
+	var exit, back, prevBack *state
 	var breaks []*state
 	savedDiags := x.c.mark()
 	for i := 0; i < 5; i++ {
@@ -870,12 +870,26 @@ func (x *fnCtx) fixpoint(entry *state, body func(head *state) (end, exit *state)
 		exit = ex
 		breaks = x.breakEnvs
 		back = joinAll(append([]*state{end}, x.continueEnvs...)...)
-		next := join(entry, back)
+		// The integers of the back edge are generalised against the
+		// previous pass's, as PHPStan generalises them; the head that
+		// follows is generalised against the head before (widen).
+		generalized := back
+		if i >= 1 && prevBack != nil {
+			generalized = back.clone()
+			generalized.generalizeBack(prevBack)
+		}
+		prevBack = generalized
+		next := join(entry, generalized)
 		if next.equal(head) {
 			break
 		}
 		if i >= 1 {
-			next.widen(head)
+			// Widened, the head may be the one this pass started from: a
+			// counter's `0|int<2, max>` is the int<0, max> it was widened
+			// to before, and another pass would compute the same.
+			if next.widen(head); next.equal(head) {
+				break
+			}
 		}
 		head = next
 		if i == 4 {
@@ -1073,12 +1087,21 @@ func fixedClassConst(e *ast.ClassConstFetch) bool {
 
 // leftAfterOnce is the state after a loop entersOnce found the body of:
 // the condition failing after an iteration, or a break, and never on the
-// way in (fixpoint's back edge and breaks).
-func (x *fnCtx) leftAfterOnce(test func(*state) (t, f *state)) *state {
+// way in (fixpoint's back edge and breaks). Where the condition holds of
+// every value the back edge leaves while the head's do not all hold it
+// (`$j < 3` of the int<1, 2> a body returning at 2 leaves), the loop is
+// left as the head leaves it, exit: PHPStan leaves the code after a loop
+// reachable unless its condition is always true or its body always ends
+// the function, and keeps what the back edge holds of the other
+// variables.
+func (x *fnCtx) leftAfterOnce(test func(*state) (t, f *state), exit *state) *state {
 	back, breaks := x.loopBack, x.loopBreaks
 	saved := x.c.mark()
 	_, f := test(back.clone())
 	x.c.rollback(saved)
+	if f.dead && !back.dead {
+		return exit
+	}
 	return joinAll(append([]*state{f}, breaks...)...)
 }
 
@@ -1098,7 +1121,7 @@ func (x *fnCtx) whileStmt(s *ast.While, env *state) {
 		return t, f
 	})
 	if once {
-		after = x.leftAfterOnce(test)
+		after = x.leftAfterOnce(test, after)
 	}
 	*env = *after
 }
@@ -1135,9 +1158,12 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 		return x.cond(s.Cond[len(s.Cond)-1], head)
 	}
 	once := x.entersOnce(env, s.Cond)
+	init := env.clone()
+	var beforeStep *state
 	after := x.fixpoint(env, func(head *state) (*state, *state) {
 		t, f := test(head)
 		x.stmt(s.Body, t)
+		beforeStep = joinAll(append([]*state{t}, x.continueEnvs...)...)
 		// `continue` runs the step too: `for ($i = 1; ; ++$i) { … continue; }`
 		// does not loop on $i = 1.
 		for _, c := range append([]*state{t}, x.continueEnvs...) {
@@ -1148,9 +1174,44 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 		return t, f
 	})
 	if once {
-		after = x.leftAfterOnce(test)
+		after = x.leftAfterOnce(test, after)
 	}
-	*env = *after
+	*env = *x.forExit(after, beforeStep, test, once, init)
+}
+
+// forExit is the state after a for loop, after, joined with what PHPStan
+// has there: the state at the end of the body generalised with the one
+// after the step (generalizeBack) and the condition failing on it, and,
+// for the integers, where the loop may not run, the state its
+// initialisation left as it is. So `for ($j = 0; $j < 10; $j++)` leaves $j
+// an int<10, max>, not the 10 the last pass computes, `for ($y = $n - 1;
+// $y >= 0; $y--)` an int, and a loop whose body returns where `$j === 2`
+// is left by its condition too. PHPStan joins the initialisation's state
+// of every variable there, `for ($x = $n; $x !== null; …)` leaving a
+// ?Node; the checker keeps the null of the others.
+func (x *fnCtx) forExit(after, beforeStep *state, test func(*state) (t, f *state), once bool, init *state) *state {
+	back := x.loopBack
+	if back == nil || back.dead || beforeStep == nil || beforeStep.dead {
+		return after
+	}
+	gen := back.clone()
+	gen.generalizeBack(beforeStep)
+	saved := x.c.mark()
+	_, f := test(gen)
+	x.c.rollback(saved)
+	out := join(after, f)
+	if once || out.dead {
+		return out
+	}
+	for k, v := range out.vars {
+		w, ok := init.vars[k]
+		if !ok || !intOnly(v.t) || !intOnly(w.t) {
+			continue
+		}
+		j := join(&state{vars: map[string]varInfo{k: v}}, &state{vars: map[string]varInfo{k: w}})
+		out.vars[k] = j.vars[k]
+	}
+	return out
 }
 
 // mayNotIterate reports whether t has a member that foreach may refuse or
