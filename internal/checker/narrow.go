@@ -2457,7 +2457,7 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 		x.excluded(els, arg, target)
 	}
 	nt := x.nativeOr(arg, at, env)
-	if !types.IsMixed(at) && !x.traitTyped(at) {
+	if !types.IsMixed(at) && (!x.traitTyped(at) || name == "is_callable" && callableArray(at)) {
 		held := x.heldExpression(arg, env)
 		// A test is always true where it leaves nothing for its false
 		// branch: a callable's array form that may name no method is taken
@@ -2487,6 +2487,25 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 		}
 	}
 	return then, els, true
+}
+
+// callableArray reports the array form of a callable, [self::class, 'm']
+// or [$this, 'm']. In a trait's body its first entry is the trait's own
+// type or name (traitTyped), and the test is still decided: it is answered
+// in the scope of each class using the trait and only where every one
+// answers alike (types.CalledFromTrait), which is the one way a type test
+// in a trait is decided for the classes it serves.
+func callableArray(t types.Type) bool {
+	s, ok := t.(types.Shape)
+	if !ok || len(s.Entries) != 2 {
+		return false
+	}
+	for _, e := range s.Entries {
+		if !e.IsInt || e.IntKey < 0 || e.IntKey > 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // calledFrom is the program as a test of a callable made in this body
