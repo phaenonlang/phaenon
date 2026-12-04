@@ -267,6 +267,9 @@ type Checker struct {
 	// refusedStatic holds the static references in constant expressions
 	// reported before the file is typed (lateStatic).
 	refusedStatic map[ast.Expr]bool
+	// writes are the properties each method of the project writes, read
+	// per class it runs for (methodwrites.go).
+	writes *methodWrites
 }
 
 // New creates a checker for the program.
@@ -1120,6 +1123,9 @@ type fnCtx struct {
 	// reference are noted in byValue, for the fold of the pipe (pipeFolds).
 	pipeLeft int
 	byValue  map[*ast.Arg]bool
+	// roots caches, per property a method called may write, what
+	// takeCertainty reads of it (methodwrites.go).
+	roots map[string]*rootInfo
 }
 
 func (c *Checker) newCtx(f *program.File, scope *program.Scope, class *program.Class, static bool) *fnCtx {
