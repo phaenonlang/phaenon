@@ -218,7 +218,7 @@ function assertedThenRead(array $xs): int
     for ($i = 0; $i < count($xs); $i++) {
         assertInts($xs);
         $v = $xs[$i];
-        if (is_int($v)) {
+        if (is_int($v)) { // want P2402 "is always true"
             $s += $v;
         }
     }

@@ -556,6 +556,9 @@ var checkerAlone = map[string][]struct {
 		"\"Generator return type must be a supertype of Generator, IteratorAggregate given\" when the file compiles; PHPStan admits any Traversable"}},
 	"generator-arrows-nested.phn": {{P2202, []int{43}, phpRefuses, "a closure whose body yields under an array, returned where an array is declared: " +
 		"\"Return value must be of type array, Generator returned\" whatever the values; PHPStan types the closure as the array and passes it"}},
+	"offset-proved-by-count.phn": {{P2402, []int{221}, notToldApartYet, "is_int() of an entry read at an offset count() proved, after an assertion " +
+		"narrowed the list to list<int>: an assertion narrows PHP's type, and PHPStan finds the same test decided of the list's entries read " +
+		"any other way (a foreach, an offset under ??); of the proved offset it keeps the value type the list had when the count was tested"}},
 	"numeric-keys.phn": {
 		{P2202, []int{49}, notToldApartYet, "(string) of a key that is an int stays an int key; PHPStan reads it as a string key"},
 		{P2103, []int{147, 149}, notToldApartYet, "the same"},
