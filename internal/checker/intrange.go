@@ -9,7 +9,8 @@ import (
 	"github.com/phaenonlang/phaenon/internal/types"
 )
 
-// Arithmetic on integer ranges, as PHPStan computes it.
+// Arithmetic on integer ranges, as PHPStan computes it where it holds
+// every value PHP gives.
 //
 // PHPStan types `$a + $b`, `$a - $b`, `$a * $b` over integers by the bounds
 // of the operands (InitializerExprTypeResolver::integerRangeMath), `$a % $b`
@@ -18,7 +19,10 @@ import (
 // a counter declared positive-int stays one when it is stepped. The
 // checker follows it case by case, and computes no range where PHPStan
 // computes none, since a range PHPStan does not have is a narrower type
-// than its own, which decides comparisons it leaves open:
+// than its own, which decides comparisons it leaves open. Where PHPStan's
+// range leaves out a value PHP gives, the result holds PHP's values too,
+// so that it decides what PHPStan's decides and PHP bears out, and nothing
+// else:
 //
 //   - a plain int on either side gives a plain int, member by member of a
 //     union (`int<1, 5> + int`, `?int + 1`): PHPStan's IntegerType is no
@@ -27,11 +31,17 @@ import (
 //     integers opens: `int<0, max> + 1` is int<1, max>, never a float, as
 //     PHPStan has it, while literals past PHP_INT_MAX make a float
 //     (pastTheIntegers, before this);
-//   - `-` keeps PHPStan's asymmetries: of an operand with an open end the
-//     result is int (`int<1, 5> - int<0, max>`), or, from a single integer,
-//     everything up to it (`5 - int<0, max>` is int<min, 5>, and so is
-//     `5 - int<min, 0>`, which is PHPStan's reading, not PHP's). A range
-//     the lattice writes may be literals to PHPStan (`1|2`), so that
+//   - `-` keeps PHPStan's asymmetries where they hold PHP's difference,
+//     from the least of the left less the greatest of the right to the
+//     greatest less the least: of an operand with an open end the result
+//     is int (`int<1, 5> - int<0, max>`), or, from a single integer,
+//     everything up to it (`5 - int<0, max>` is int<min, 5>). PHPStan reads
+//     `5 - int<min, 0>` so too, where PHP gives 5 or more, and
+//     `5 - int<-3, max>`, where PHP gives up to 8: the result holds both
+//     readings, int and int<min, 8>. Of a single integer, PHP's reads an
+//     open end as the platform's bound where the difference then stays
+//     inside the integers: `PHP_INT_MIN - int<min, 0>` is int<min, 0>. A
+//     range the lattice writes may be literals to PHPStan (`1|2`), so that
 //     reading is held beside the range's;
 //   - `*` multiplies the bounds, an open one as infinity, and opens a
 //     product past the integers: `int<0, max> * -2` is int<min, 0>; a
@@ -174,26 +184,61 @@ func integerRangeMath(r types.Int, op token.Kind, o types.Int) types.Type {
 	case token.Kind('+'):
 		min, max = addBound(rmin, omin), addBound(rmax, omax)
 	case token.Kind('-'):
-		switch {
-		case o.Lo == o.Hi:
-			min, max = subBound(rmin, omin), subBound(rmax, omin)
-		case r.Lo == r.Hi && (omin == nil || omax == nil):
-			min, max = nil, rmin
-		case omin == nil || omax == nil:
-			// A range the lattice writes may be literals to PHPStan, `1|2`,
-			// each of which it reads as the single integer above: the
-			// result holds both readings.
-			ranged := subRange(rmin, rmax, omin, omax)
-			return types.MakeUnion(ranged, fromInterval(nil, rmax))
-		default:
-			return subRange(rmin, rmax, omin, omax)
-		}
+		// PHP's difference runs from the least of r less the greatest of
+		// o to the greatest of r less the least of o, open where either
+		// is. PHPStan's is narrower where one of its asymmetries leaves
+		// out values PHP gives: `5 - int<min, 0>` is int<min, 5> to it
+		// and 5 or more to PHP. The result holds both, so that it decides
+		// what PHPStan's decides and PHP bears out, and nothing else.
+		return types.MakeUnion(stanDifference(r, o), phpDifference(r, o))
 	case token.Kind('*'):
 		min, max = mulBounds(rmin, rmax, omin, omax)
 	default:
 		return types.TInt
 	}
 	return fromInterval(min, max)
+}
+
+// phpDifference is r - o as PHP computes it: from the least of r less the
+// greatest of o to the greatest of r less the least of o, open where either
+// is. Of a single integer, an open end of o is the platform's bound where
+// that keeps the whole difference inside the integers: `PHP_INT_MIN -
+// int<min, 0>` is int<min, 0>, `PHP_INT_MIN - PHP_INT_MIN` being 0, and
+// `5 - int<min, 0>` stays open above, past PHP_INT_MAX.
+func phpDifference(r, o types.Int) types.Type {
+	rmin, rmax, omin, omax := lower(r), upper(r), lower(o), upper(o)
+	if r.Lo == r.Hi && (omin == nil || omax == nil) {
+		lo, hi := omin, omax
+		if lo == nil {
+			lo = big.NewInt(math.MinInt64)
+		}
+		if hi == nil {
+			hi = big.NewInt(math.MaxInt64)
+		}
+		if a, b := subBound(rmin, hi), subBound(rmax, lo); a.IsInt64() && b.IsInt64() {
+			return fromInterval(a, b)
+		}
+	}
+	return fromInterval(subBound(rmin, omax), subBound(rmax, omin))
+}
+
+// stanDifference is r - o as PHPStan's integerRangeMath computes it, with
+// its asymmetries: of a single integer less a range with an open end, all
+// up to that integer, whichever end is open.
+func stanDifference(r, o types.Int) types.Type {
+	rmin, rmax, omin, omax := lower(r), upper(r), lower(o), upper(o)
+	switch {
+	case o.Lo == o.Hi:
+		return fromInterval(subBound(rmin, omin), subBound(rmax, omin))
+	case r.Lo == r.Hi && (omin == nil || omax == nil):
+		return fromInterval(nil, rmin)
+	case omin == nil || omax == nil:
+		// A range the lattice writes may be literals to PHPStan, `1|2`,
+		// each of which it reads as the single integer above: the
+		// result holds both readings.
+		return types.MakeUnion(subRange(rmin, rmax, omin, omax), fromInterval(nil, rmax))
+	}
+	return subRange(rmin, rmax, omin, omax)
 }
 
 // subRange is a range minus a range that is no single integer, in

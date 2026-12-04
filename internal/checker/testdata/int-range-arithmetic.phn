@@ -1,8 +1,9 @@
 namespace IntRangeArithmetic;
 
 // Arithmetic on an integer range gives the range PHPStan computes
-// (InitializerExprTypeResolver::integerRangeMath and getModType), and what
-// PHP guarantees of it is the same arithmetic on what PHP guarantees of the
+// (InitializerExprTypeResolver::integerRangeMath and getModType), with the
+// values PHP gives where PHPStan's range leaves some out, and what PHP
+// guarantees of it is the same arithmetic on what PHP guarantees of the
 // operands: a range computed from count(), strlen(), a literal or a native
 // test decides a comparison and a test of truthiness, one computed from a
 // docblock's range does not, as PHPStan decides them by the native types
@@ -391,4 +392,34 @@ function identityOfAComputedLiteral(int $d): void
     $v = $d - 7;
     if ($v === 0) { echo 1; }
     if ($v) { echo 2; } // want P2402 "always false (0)", P2401
+}
+
+// A difference holds every value PHP gives: a single integer less a range
+// open below, or open above from below 0, is no longer everything up to
+// that integer. PHPStan types `5 - $d`, `5 - (count($xs) - 3)` and the
+// `-=` as int<min, 5>, which leaves out what PHP gives (8 for three
+// entries, and for none), so that its "always false" on `> 5` and "always
+// true" on `<= 5` are untrue (phpstan_test.go, allowAt). All up to
+// PHP_INT_MIN was PHP_INT_MIN itself, of which PHP gives more; less a
+// range open below, PHP_INT_MIN stays between PHP_INT_MIN and 0.
+/** @param list<int> $xs */
+function differences(array $xs): void
+{
+    $d = -count($xs);
+    $e = 5 - $d;
+    if ($e > 5) { echo 1; }
+    if ($e <= 5) { echo 2; }
+    $f = 5 - (count($xs) - 3);
+    if ($f > 5) { echo 3; }
+    if ($f > 8) { return; } // want P2402 "between int<min, 8> and 8 is always false", P2401
+    $g = 5;
+    $g -= $d;
+    if ($g > 5) { echo 4; }
+    $h = 5 - count($xs);
+    if ($h > 5) { return; } // want P2402 "between int<min, 5> and 5 is always false", P2401
+    $v = PHP_INT_MIN;
+    $v -= $d;
+    if ($v > PHP_INT_MIN) { echo 5; }
+    $min = PHP_INT_MIN;
+    if ($min - $d <= 0) { echo 6; } // want P2402 "between int<min, 0> and 0 is always true"
 }

@@ -133,8 +133,8 @@ func TestPHPStanParity(t *testing.T) {
 	}
 	// allowAt is allowIn for the lines named and no other: PHPStan sees
 	// there, under that identifier, a mistake the checker reports on
-	// another line. A line listed that PHPStan does not report so fails
-	// the run.
+	// another line, or claims there what php does not bear out. A line
+	// listed that PHPStan does not report so fails the run.
 	allowAt := map[string]map[string][]int{
 		// The file's findings are overrides whose native types are apart.
 		// The emitter rewrites those of the overriding method until they
@@ -200,6 +200,14 @@ func TestPHPStanParity(t *testing.T) {
 		// settype() only where PHP's type of the value keeps it
 		// (settypeKeeps).
 		"truthiness-of-a-documented-type.phn": {"ternary.alwaysTrue": {986}},
+		// Claims of PHPStan's that php does not bear out. A single integer
+		// less a range open below, or open above from below 0, is all up
+		// to that integer to PHPStan's integerRangeMath: `5 - $d` of a
+		// `$d = -count($xs)` is int<min, 5> to it, so `> 5` is always false
+		// and `<= 5` always true, where php gives 8 for three entries
+		// (410, 411; 413 of `5 - (count($xs) - 3)`, 8 for an empty list;
+		// 417 of `-=`).
+		"int-range-arithmetic.phn": {"greater.alwaysFalse": {410, 413, 417}, "smallerOrEqual.alwaysTrue": {411}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
