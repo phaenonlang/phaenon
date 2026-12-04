@@ -1491,6 +1491,13 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 					}
 					return x.subtract(t, other, x.p())
 				}, false)
+			} else if native := x.nativeVar(target, env); native != nil && isNullType(other) && types.IsNullable(native) {
+				// A null PHP's type holds and the checker's does not, as
+				// after `$this->n--;` of a ?int, which PHP leaves null: the
+				// failing test takes it from PHP's type, as PHP does, for a
+				// property or an offset as for a variable, so that the way
+				// the test found it null and this one join to PHP's ?int.
+				x.narrowPathNative(els, target, x.subtract(targetT, other, x.p()), types.StripNull(native), false)
 			} else {
 				x.narrowPath(els, target, x.subtract(targetT, other, x.p()), false)
 			}

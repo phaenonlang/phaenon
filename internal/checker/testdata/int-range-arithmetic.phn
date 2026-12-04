@@ -488,3 +488,28 @@ function boundADocblockGives(int $p, int $n): void
     }
     if ($j > 0) { echo 3; }
 }
+
+// PHP leaves null as it is on a decrement, of a property or a static
+// property as of a variable: a test of null after it decides nothing,
+// however many there are, where PHPStan calls each impossible
+// (phpstan_test.go, allowAt). A test that found the value not null still
+// decides one within it.
+final class Countdown
+{
+    public ?int $left = null;
+
+    public static ?int $shared = null;
+
+    public function tick(): void
+    {
+        $this->left--; // want P2301 "cannot decrement int|null"
+        if ($this->left === null) { echo 1; }
+        if ($this->left === null) { echo 2; }
+        if ($this->left !== null) {
+            if ($this->left === null) { return; } // want P2305 "between int and null is always false"
+        }
+        self::$shared--; // want P2301 "cannot decrement int|null"
+        if (self::$shared !== null) { echo 3; }
+        if (self::$shared === null) { echo 4; }
+    }
+}

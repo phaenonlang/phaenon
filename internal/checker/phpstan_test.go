@@ -207,7 +207,13 @@ func TestPHPStanParity(t *testing.T) {
 		// and `<= 5` always true, where php gives 8 for three entries
 		// (410, 411; 413 of `5 - (count($xs) - 3)`, 8 for an empty list;
 		// 417 of `-=`).
-		"int-range-arithmetic.phn": {"greater.alwaysFalse": {410, 413, 417}, "smallerOrEqual.alwaysTrue": {411}},
+		// PHPStan types the decrement of a nullable int as an int, where
+		// php leaves the null as it is: each test of null after
+		// `$this->left--;` and `self::$shared--;` is impossible to it, and
+		// php finds the property null where it was (506, 507, 508, 512,
+		// 513).
+		"int-range-arithmetic.phn": {"greater.alwaysFalse": {410, 413, 417}, "smallerOrEqual.alwaysTrue": {411},
+			"identical.alwaysFalse": {506, 507, 513}, "notIdentical.alwaysTrue": {508, 512}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
