@@ -909,13 +909,13 @@ func (c *Checker) checkUses(f *program.File, uses []*ast.Use, toks []token.Token
 
 // fnCtx is the context of one function-like body.
 type fnCtx struct {
-	// certainOperands says the last binary comparison's operands have the
-	// PHP types they were inferred with (no docblock refinement), so an
-	// outcome the ranges decide is reportable.
-	certainOperands bool
-	c               *Checker
-	file            *program.File
-	class           *program.Class
+	// compareNatives are the types PHP guarantees of the last binary
+	// comparison's operands (nativeOr): an outcome their ranges decide is
+	// reportable, as PHPStan decides it by the native types.
+	compareNatives [2]types.Type
+	c              *Checker
+	file           *program.File
+	class          *program.Class
 	// bindThis, when set, is the object the next closure literal is
 	// called with (`(fn () => $this->x)->call($o)`): child gives that
 	// closure $this and its class's scope, then clears it.
@@ -924,8 +924,12 @@ type fnCtx struct {
 	// checked that its body names exactly once, in a read
 	// (untouched.go); arith holds the two sides of the arithmetic
 	// being typed. Both serve the proof an extra check needs (extra.go).
-	untouched    untouched
-	arith        arithOperands
+	untouched untouched
+	arith     arithOperands
+	// arithNatives is what PHP guarantees of each arithmetic expression
+	// over integers typed last, where it differs from the type inferred
+	// (intrange.go): phpType reads it.
+	arithNatives map[ast.Expr]arithNative
 	static       bool // no $this
 	inConst      bool // checking a constant expression: an attribute argument, a constant, a default
 	constClosure bool // a closure inside a constant expression: static, capturing nothing (P2531)
