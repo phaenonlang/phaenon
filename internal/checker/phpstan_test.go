@@ -164,6 +164,16 @@ func TestPHPStanParity(t *testing.T) {
 		// checker forgets the proved offset where the list's value type
 		// changes and reads the int PHP holds there.
 		"offset-proved-by-count.phn": {"assignOp.invalid": {209}, "return.type": {244}},
+		// settype($zs, 'array') of what json_decode() gave, found truthy:
+		// PHPStan's settype() extension types the value by the @var tag,
+		// a list, and calls the test after it always true. That is true
+		// where $associative is true, as here, since json_decode() returns
+		// no object then, and untrue where it is not, a truthy object made
+		// an empty array; the checker knows nothing of json_decode()'s
+		// return by its arguments, and keeps what a test found through
+		// settype() only where PHP's type of the value keeps it
+		// (settypeKeeps).
+		"truthiness-of-a-documented-type.phn": {"ternary.alwaysTrue": {986}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
