@@ -344,12 +344,15 @@ func (x *fnCtx) narrowPath(env *state, e ast.Expr, t types.Type, define bool) {
 			return
 		}
 		// Narrowing keeps the member paths: the object is the same one, and
-		// what a test found of it.
+		// what a test found of it. An offset a test of count() proved goes:
+		// its type is the value type of the list as it was (state.proved).
 		var found types.Type
 		if ok && info.found != nil && types.Equal(info.found, info.t) {
 			found = t
 		}
-		env.vars[p.Name] = varInfo{t: t, maybe: ok && info.maybe && !define, native: narrowNative(info.native, t, x.p()), conds: info.conds, guaranteed: info.guaranteed, rewritten: info.rewritten, found: found, foundTruth: info.foundTruth, held: info.held}
+		env.vars[p.Name] = varInfo{t: t, maybe: ok && info.maybe && !define, native: narrowNative(info.native, t, x.p()), conds: info.conds, guaranteed: info.guaranteed, rewritten: info.rewritten, found: found, foundTruth: info.foundTruth, held: info.held,
+			callNative: info.callNative}
+		env.dropProvedUnder("$"+p.Name, t, x.p())
 		if ok {
 			env.applyConds(p.Name, t, x.p())
 		}
@@ -360,6 +363,7 @@ func (x *fnCtx) narrowPath(env *state, e ast.Expr, t types.Type, define bool) {
 	}
 	if key, ok := x.pathKey(e); ok {
 		env.setPath(key, t)
+		env.dropProvedUnder(key, t, x.p())
 	}
 }
 
@@ -1148,6 +1152,7 @@ func (x *fnCtx) valuesOf(arr ast.Expr, env *state) types.Type {
 // array_keys($r) is the other way (keysSource). Whatever changes $r or $k
 // forgets it (state.invalidatePrefix, state.set).
 func (x *fnCtx) rememberKeyOf(assign *ast.Assign, name string, value ast.Expr, env *state) {
+	x.rememberLastOffset(assign, name, value, env)
 	c, ok := unparen(value).(*ast.Call)
 	if !ok {
 		return
@@ -1203,6 +1208,33 @@ func (x *fnCtx) rememberKeyOf(assign *ast.Assign, name string, value ast.Expr, e
 		return
 	}
 	env.setConds(name, &condHolder{whenType: when, offsets: map[string]types.Type{key: val}})
+}
+
+// rememberLastOffset records, on `$k = count($list) - 1` as a statement,
+// that `$list[$k]` is there where $list is a list that cannot be empty,
+// as PHPStan has it (AssignHandler): the last offset of the list.
+func (x *fnCtx) rememberLastOffset(assign *ast.Assign, name string, value ast.Expr, env *state) {
+	m, ok := unparen(value).(*ast.Binary)
+	if !ok || m.Op != token.Kind('-') || x.stmtExpr != ast.Expr(assign) {
+		return
+	}
+	one, ok := unparen(m.Right).(*ast.IntLit)
+	if !ok {
+		return
+	}
+	if v, isLit := types.IsIntLit(intLitType(one.Raw)); !isLit || v != 1 {
+		return
+	}
+	arr, ok := x.countedArg(m.Left)
+	if !ok {
+		return
+	}
+	if t := x.pathType(arr, env); !allLists(t) || !certainlyNonEmpty(t) {
+		return
+	}
+	if key, ok := x.pathKey(&ast.Index{S: value.Span(), Array: arr, Index: &ast.Variable{S: value.Span(), Name: name}}); ok {
+		env.setProvedPath(key, x.valuesOf(arr, env))
+	}
 }
 
 // certainlyNonEmpty reports an array type every value of which holds an
@@ -1447,7 +1479,18 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 			// documented int<1, max> leaves PHP's int as it was.
 			x.narrowPathWith(then, target, targetT, func(t types.Type) types.Type { return types.Intersect(t, other, x.p()) }, true)
 			if types.IsSubtype(other, boundsOf(targetT), x.p()) {
-				x.narrowPathWith(els, target, targetT, func(t types.Type) types.Type { return x.subtract(t, other, x.p()) }, false)
+				// Of a value the docblock's type gives as the int, string,
+				// float or enum case compared with, nothing of PHP's type is
+				// left where the identity fails, as PHPStan has it: under
+				// `@param 7 $d` over `int $d`, after `if ($d === 7) {}` PHP's
+				// type is 7. Of true, false and null it keeps the rest.
+				gone := strict && leavesNothing(other) && isNeverType(x.subtract(targetT, other, x.p()))
+				x.narrowPathWith(els, target, targetT, func(t types.Type) types.Type {
+					if gone {
+						return types.TNever
+					}
+					return x.subtract(t, other, x.p())
+				}, false)
 			} else {
 				x.narrowPath(els, target, x.subtract(targetT, other, x.p()), false)
 			}
@@ -1493,6 +1536,16 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 			at := x.pathType(arg, env)
 			x.narrowPathWith(then, arg, at, func(m types.Type) types.Type { return types.Intersect(m, t, x.p()) }, true)
 			x.narrowPathWith(els, arg, at, func(m types.Type) types.Type { return x.subtract(m, t, x.p()) }, false)
+		}
+	}
+	// `$x::class === Dog::class`, `get_class($x) == Dog::class`: $x is a
+	// Dog where the two are equal (with != and !==, the branches swap
+	// below). Where they differ, $x may still be a subclass of Dog, or a
+	// Dog of a class it extends, and nothing is taken away, as PHPStan
+	// takes nothing away.
+	for _, side := range [][2]ast.Expr{{e.Left, e.Right}, {e.Right, e.Left}} {
+		if obj, class, ok := x.classIdentity(side[0], side[1]); ok {
+			x.narrowPath(then, obj, types.Intersect(x.pathType(obj, env), class, x.p()), true)
 		}
 	}
 	// `$x === []` / `$x !== []`, the empty array on either side. A value
@@ -1556,6 +1609,100 @@ var gettypeNames = map[string]types.Type{
 	"array":   types.TArray,
 	"object":  types.TObject,
 	"NULL":    types.TNull,
+}
+
+// classIdentity reads one side of a comparison as the class of an object,
+// `$x::class` or get_class($x), and the other as a class written
+// `Dog::class` (or self::class, parent::class): the object and the class.
+// In a trait's body self::class narrows to the trait's own type, the self
+// of its signatures.
+// PHPStan narrows by nothing else: not by a class's name in a string, by
+// another object's class or by a class-string value, and not by
+// static::class, the class of the call.
+func (x *fnCtx) classIdentity(side, other ast.Expr) (ast.Expr, types.Type, bool) {
+	obj := x.objectOfClass(side)
+	if obj == nil {
+		return nil, nil, false
+	}
+	class, ok := x.writtenClass(other)
+	return obj, class, ok
+}
+
+// objectOfClass is $x of `$x::class` or get_class($x), nil for any other
+// expression.
+func (x *fnCtx) objectOfClass(e ast.Expr) ast.Expr {
+	e = unparen(e)
+	if obj := classOfSubject(e); obj != nil {
+		return obj
+	}
+	c, ok := e.(*ast.Call)
+	if !ok || c.Args == nil || c.Args.FirstClassCallable || c.Args.Partial() || len(c.Args.Args) != 1 {
+		return nil
+	}
+	n, ok := c.Callee.(*ast.Name)
+	if !ok {
+		return nil
+	}
+	if fn := x.lookupFunction(n); fn == nil || !strings.EqualFold(fn.Name, "get_class") {
+		return nil
+	}
+	a := c.Args.Args[0]
+	if a.Unpack || a.Value == nil || a.Name != nil && a.Name.Name != "object" {
+		return nil
+	}
+	return a.Value
+}
+
+// writtenClass is the class of `Dog::class`, self::class or
+// parent::class, as an object type; false for static::class, a class not
+// known and any other expression.
+func (x *fnCtx) writtenClass(e ast.Expr) (types.Type, bool) {
+	c, ok := unparen(e).(*ast.ClassConstFetch)
+	if !ok {
+		return nil, false
+	}
+	if id, ok := c.Name.(*ast.Ident); !ok || !strings.EqualFold(id.Name, "class") {
+		return nil, false
+	}
+	n, ok := c.Class.(*ast.Name)
+	if !ok {
+		return nil, false
+	}
+	switch specialClassName(n) {
+	case "static":
+		return nil, false
+	case "self":
+		if x.class == nil {
+			return nil, false
+		}
+		return types.NewClass(x.class.Name), true
+	case "parent":
+		if x.class == nil || x.class.ParentClass() == nil {
+			return nil, false
+		}
+		return types.NewClass(x.class.ParentClass().Name), true
+	}
+	name := x.res.ClassName(n)
+	if x.p().Class(name) == nil {
+		return nil, false // a class not known narrows nothing: its name is reported already
+	}
+	return types.NewClass(name), true
+}
+
+// unknownClassName reports `Missing::class` for a class the program does
+// not know. PHPStan reads it as the name of some class, which may be any
+// class's subclass, so that no comparison of it is always false; the
+// class not known is the one finding.
+func (x *fnCtx) unknownClassName(e ast.Expr) bool {
+	c, ok := unparen(e).(*ast.ClassConstFetch)
+	if !ok {
+		return false
+	}
+	if id, ok := c.Name.(*ast.Ident); !ok || !strings.EqualFold(id.Name, "class") {
+		return false
+	}
+	n, ok := c.Class.(*ast.Name)
+	return ok && specialClassName(n) == "" && x.p().Class(x.res.ClassName(n)) == nil
 }
 
 // gettypeArg reports a call to PHP's gettype() and the value it names.
@@ -1851,10 +1998,12 @@ func (x *fnCtx) ordering(e *ast.Binary, env *state) (then, els *state) {
 	x.objectNumberComparison(e.Op, lt, rt, e.S)
 	then, els = env.clone(), env.clone()
 	// A range from a docblock (`@param positive-int`) is not certain: PHP
-	// may still pass what the check refuses (checker.md §9).
-	certain := types.Equal(x.nativeOr(e.Left, lt, env), lt) && types.Equal(x.nativeOr(e.Right, rt, env), rt)
-	if li, ok := lt.(types.Int); ok && certain {
-		if ri, ok := rt.(types.Int); ok {
+	// may still pass what the check refuses (checker.md §9). What PHP
+	// guarantees of the operands decides, as the native types decide it to
+	// PHPStan: a native int narrowed by a test, or computed from count().
+	nl, nr := x.nativeOr(e.Left, lt, env), x.nativeOr(e.Right, rt, env)
+	if li, ok := nl.(types.Int); ok && intOnly(lt) {
+		if ri, ok := nr.(types.Int); ok && intOnly(rt) {
 			if always, value := orderingOutcome(e.Op, li, ri); always {
 				x.report(e.S, P2402, "comparison between %s and %s is always %v", x.typeName(lt), x.typeName(rt), value)
 				if value {
@@ -1865,6 +2014,8 @@ func (x *fnCtx) ordering(e *ast.Binary, env *state) (then, els *state) {
 			}
 		}
 	}
+	x.countedOffset(then, e, e.Op, env)
+	x.countedOffset(els, e, negateOrdering(e.Op), env)
 	c, ok := x.countCompare(e)
 	if !ok {
 		x.lengthNarrow(then, e, e.Op, env)
@@ -1879,6 +2030,87 @@ func (x *fnCtx) ordering(e *ast.Binary, env *state) (then, els *state) {
 	x.countNarrow(then, c, c.op, at)
 	x.countNarrow(els, c, negateOrdering(c.op), at)
 	return then, els
+}
+
+// countedOffset records, where `$i < count($list)` holds by op (or
+// `count($list) > $i`, the comparison seen from the other side), that
+// `$list[$i]` is there, as PHPStan's comparison narrowing infers it
+// (BinaryOpHandler): $list a list, and $i an int that is not negative and
+// no constant. So does `$i < count($list) - $n` and `$i <= count($list) -
+// $n` with $n at least 1. A test that fails, `$i >= count($list)` before a
+// return, holds the other comparison where it does not hold. The offset
+// is a path: whatever changes $list or $i forgets it (state.set), and a
+// write at it keeps the list a list (assignIndex's existing).
+func (x *fnCtx) countedOffset(env *state, e *ast.Binary, op token.Kind, at *state) {
+	if env.dead {
+		return
+	}
+	idx, right := e.Left, e.Right
+	switch op {
+	case token.Kind('>'), token.T_IS_GREATER_OR_EQUAL:
+		idx, right = e.Right, e.Left
+		op = flipOrdering(op)
+	}
+	if op != token.Kind('<') && op != token.T_IS_SMALLER_OR_EQUAL {
+		return
+	}
+	arg, ok := x.countedArg(right)
+	if !ok {
+		// `count($list) - $n`, $n at least 1.
+		m, isMinus := unparen(right).(*ast.Binary)
+		if !isMinus || m.Op != token.Kind('-') {
+			return
+		}
+		if arg, ok = x.countedArg(m.Left); !ok {
+			return
+		}
+		if n, isInt := x.pathType(m.Right, at).(types.Int); !isInt || n.Lo < 1 {
+			return
+		}
+	} else if op != token.Kind('<') {
+		return // `$i <= count($list)` may be one past the end
+	}
+	i, isInt := x.pathType(idx, at).(types.Int)
+	if !isInt || i.Lo < 0 || i.Lo == i.Hi || !allLists(x.pathType(arg, at)) {
+		return
+	}
+	if key, ok := x.pathKey(&ast.Index{S: e.S, Array: arg, Index: idx}); ok {
+		env.setProvedPath(key, x.valuesOf(arg, at))
+	}
+}
+
+// countedArg is what count($x) or sizeof($x) counts, PHP's own as the
+// call resolves it, in its normal mode: the expression's first argument.
+func (x *fnCtx) countedArg(e ast.Expr) (ast.Expr, bool) {
+	call, ok := unparen(e).(*ast.Call)
+	if !ok {
+		return nil, false
+	}
+	n, isName := call.Callee.(*ast.Name)
+	if !isName || call.Args == nil || call.Args.Closure() || len(call.Args.Args) != 1 {
+		return nil, false
+	}
+	first := call.Args.Args[0]
+	if first.Value == nil || first.Unpack || first.Name != nil && first.Name.Name != "value" {
+		return nil, false
+	}
+	fn := x.lookupFunction(n)
+	if fn == nil || !strings.EqualFold(fn.Name, "count") && !strings.EqualFold(fn.Name, "sizeof") {
+		return nil, false
+	}
+	return first.Value, true
+}
+
+// allLists reports a type every value of which is a list (isList),
+// PHPStan's isList() yes.
+func allLists(t types.Type) bool {
+	members := types.Members(t)
+	for _, m := range members {
+		if !isList(m) {
+			return false
+		}
+	}
+	return len(members) > 0
 }
 
 // lengthNarrow narrows what strlen() or mb_strlen() measures where its
@@ -1967,6 +2199,18 @@ func (x *fnCtx) rangeNarrow(env *state, target ast.Expr, t, bound types.Type, op
 	if narrowed {
 		x.narrowPath(env, target, out, false)
 	}
+}
+
+// leavesNothing reports a literal of which PHPStan leaves nothing of the
+// native type where an identity with it fails, the docblock's type being
+// that literal: an int, a string, a float or an enum case, not true, false
+// or null, of which it keeps the rest of the type.
+func leavesNothing(t types.Type) bool {
+	switch t.(type) {
+	case types.Int, types.StringLit, types.FloatLit, types.EnumCase:
+		return true
+	}
+	return false
 }
 
 // comparedAway is what PHPStan takes from a value `$x op b` holds of
@@ -2105,7 +2349,17 @@ func (x *fnCtx) instanceofCond(e *ast.Instanceof, env *state) (then, els *state)
 		return then, els
 	}
 	_, literalClass := e.Class.(*ast.Name)
-	if nt := x.nativeOr(e.Expr, t, env); !types.IsMixed(t) && literalClass {
+	if c, ok := target.(types.Class); ok && literalClass && !types.IsMixed(t) && !x.traitTyped(target) {
+		// No object is an instance of a trait, whatever classes use it:
+		// PHP's instanceof is false, as PHPStan reports it.
+		if cl := x.p().Class(c.Name); cl != nil && cl.Kind == ast.KindTrait {
+			x.condValueType = types.TFalse
+			x.report(e.S, P2306, "%s is never an instance of %s", x.typeName(t), x.typeName(target))
+			x.narrowPath(then, e.Expr, types.Intersect(t, target, x.p()), true) // an object read as the trait, as PHPStan reads it
+			return then, els
+		}
+	}
+	if nt := x.nativeOr(e.Expr, t, env); !types.IsMixed(t) && literalClass && !x.traitTyped(t) && !x.traitTyped(target) {
 		// `$x instanceof $class` with a class-string<Foo> tests for a
 		// subclass the string names: never decided here, as PHPStan.
 		if _, isObject := target.(types.Object); !isObject {
@@ -2145,6 +2399,12 @@ func isParamType(t types.Type) bool {
 func (x *fnCtx) instanceofTarget(e *ast.Instanceof, env *state) types.Type {
 	switch c := e.Class.(type) {
 	case *ast.Name:
+		if specialClassName(c) == "parent" && x.inTraitBody() {
+			if parents := x.traitParents(c.S); len(parents) > 0 {
+				return classTypes(parents)
+			}
+			return types.TObject
+		}
 		if specialClassName(c) == "parent" && x.class != nil {
 			if pc := x.class.ParentClass(); pc != nil {
 				return types.Class{Name: pc.Name}
@@ -2240,18 +2500,35 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 			}
 			x.call(e, env, nil)
 			ct := x.pathType(e.Args.Args[1].Value, env)
-			var cls types.Type
-			switch c := ct.(type) {
-			case types.StringLit:
-				cls = types.Class{Name: c.V}
-			case types.ClassString:
-				cls = types.TObject // some class: the subject is an object, or a class-string
-				if c.Of != nil {
-					cls = c.Of
+			// One class or several, `self::class` in a trait two classes
+			// use: the subject is one of them where the test holds, and
+			// not the one it is tested against, whichever that is, where
+			// it fails, which only a single class says.
+			var classes []types.Type
+			for _, m := range types.Members(ct) {
+				switch c := m.(type) {
+				case types.StringLit:
+					classes = append(classes, types.Class{Name: c.V})
+				case types.ClassString:
+					if c.Of != nil {
+						classes = append(classes, c.Of)
+					} else {
+						classes = append(classes, types.TObject) // some class: the subject is an object, or a class-string
+					}
+				case types.String:
+					classes = append(classes, types.TObject)
+				default:
+					classes = nil
 				}
-			case types.String:
-				cls = types.TObject
+				if classes == nil {
+					break
+				}
 			}
+			var cls types.Type
+			if classes != nil {
+				cls = types.MakeUnion(classes...)
+			}
+			single := len(classes) == 1
 			then, els = env.clone(), env.clone()
 			x.condValueType = types.TBool
 			if cls == nil {
@@ -2272,7 +2549,9 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 				}, true)
 			} else {
 				x.narrowPathWith(then, arg, at, func(t types.Type) types.Type { return types.Intersect(t, cls, x.p()) }, true)
-				x.narrowPathWith(els, arg, at, func(t types.Type) types.Type { return x.subtract(t, cls, x.p()) }, false)
+				if single {
+					x.narrowPathWith(els, arg, at, func(t types.Type) types.Type { return x.subtract(t, cls, x.p()) }, false)
+				}
 			}
 			return then, els, true
 		case "mb_check_encoding":
@@ -2343,6 +2622,28 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 			} else {
 				x.narrowPathWith(then, arg, at, func(t types.Type) types.Type { return types.Intersect(t, v, x.p()) }, true)
 			}
+			// `in_array($x::class, [A::class, B::class], true)`: $x is an A
+			// or a B, as each identity would make it (classIdentity).
+			if obj := x.objectOfClass(arg); obj != nil {
+				if list, ok := unparen(e.Args.Args[1].Value).(*ast.ArrayLit); ok && len(list.Items) > 0 {
+					var classes []types.Type
+					for _, it := range list.Items {
+						if it == nil || it.Unpack || it.ByRef {
+							classes = nil
+							break
+						}
+						class, ok := x.writtenClass(it.Value)
+						if !ok {
+							classes = nil
+							break
+						}
+						classes = append(classes, class)
+					}
+					if classes != nil {
+						x.narrowPath(then, obj, types.Intersect(x.pathType(obj, env), types.MakeUnion(classes...), x.p()), true)
+					}
+				}
+			}
 			return then, els, true
 		case "assert":
 			then, els = x.cond(arg, env)
@@ -2381,34 +2682,112 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	x.call(e, env, nil)
 	x.condValueType = types.TBool
 	at := x.pathType(arg, env)
+	h := x.calledFrom()
 	then, els = env.clone(), env.clone()
 	var nthen, nels types.Type
 	if nold := x.nativeVar(arg, env); nold != nil {
-		nthen, nels = types.Intersect(nold, target, x.p()), x.subtract(nold, target, x.p())
+		nthen, nels = types.Intersect(nold, target, h), x.subtract(nold, target, h)
 	}
-	x.narrowPathNative(then, arg, types.Intersect(at, target, x.p()), nthen, true)
-	x.narrowPathNative(els, arg, x.subtract(at, target, x.p()), nels, false)
+	atElse := x.subtract(at, target, h)
+	x.narrowPathNative(then, arg, types.Intersect(at, target, h), nthen, true)
+	x.narrowPathNative(els, arg, atElse, nels, false)
 	if isNullType(target) {
 		// Where is_null() fails the value is not null. Other predicates are
 		// not exact both ways: is_resource() fails on a closed resource.
 		x.excluded(els, arg, target)
 	}
 	nt := x.nativeOr(arg, at, env)
-	if !types.IsMixed(at) {
+	if !types.IsMixed(at) && (!x.traitTyped(at) || name == "is_callable" && callableArray(at)) {
 		held := x.heldExpression(arg, env)
-		if _, isNever := types.Intersect(at, target, x.p()).(types.Never); isNever {
+		// A test is always true where it leaves nothing for its false
+		// branch: a callable's array form that may name no method is taken
+		// where a callable is expected and still leaves itself there. The
+		// array written in the call, `is_callable([$o, 'm'])`, is a test of
+		// the method in PHPStan (method_exists()), which never calls it
+		// always true.
+		inline := arg
+		for {
+			p, ok := inline.(*ast.Paren)
+			if !ok {
+				break
+			}
+			inline = p.Expr
+		}
+		_, literal := inline.(*ast.ArrayLit)
+		if _, isNever := types.Intersect(at, target, h).(types.Never); isNever {
 			x.condValueType = types.TFalse
-			if _, never := types.Intersect(nt, target, x.p()).(types.Never); never && !types.IsMixed(nt) && !held {
+			if _, never := types.Intersect(nt, target, h).(types.Never); never && !types.IsMixed(nt) && !held {
 				x.report(e.S, P2402, "%s() on %s is always false", name, x.typeName(at))
 			}
-		} else if types.IsSubtype(at, target, x.p()) && !isParamType(at) {
+		} else if types.IsSubtype(at, target, h) && isNeverType(atElse) && !isParamType(at) {
 			x.condValueType = types.TTrue
-			if !types.IsMixed(nt) && types.IsSubtype(nt, target, x.p()) && !held {
+			if !types.IsMixed(nt) && types.IsSubtype(nt, target, h) && isNeverType(x.subtract(nt, target, h)) && !held && !(literal && name == "is_callable") {
 				x.report(e.S, P2402, "%s() on %s is always true", name, x.typeName(at))
 			}
 		}
 	}
 	return then, els, true
+}
+
+// callableArray reports the array form of a callable, [self::class, 'm']
+// or [$this, 'm']. In a trait's body its first entry is the trait's own
+// type or name (traitTyped), and the test is still decided: it is answered
+// in the scope of each class using the trait and only where every one
+// answers alike (types.CalledFromTrait), which is the one way a type test
+// in a trait is decided for the classes it serves.
+func callableArray(t types.Type) bool {
+	s, ok := t.(types.Shape)
+	if !ok || len(s.Entries) != 2 {
+		return false
+	}
+	for _, e := range s.Entries {
+		if !e.IsInt || e.IntKey < 0 || e.IntKey > 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// calledFrom is the program as a test of a callable made in this body
+// sees it: with the class whose scope the body runs in and whether it has
+// $this (types.CalledFrom). A trait's body runs in the scope of each class
+// that uses it, through another trait too, but for one whose own method
+// replaces the trait's (runsBody), as traitUserConstants reads them
+// (types.CalledFromTrait). An anonymous class is asked of the hierarchy by
+// no name, and its scope is not known.
+func (x *fnCtx) calledFrom() types.Hierarchy {
+	c := x.class
+	switch {
+	case c == nil || c.Anonymous:
+		return types.CalledFrom(x.p(), "", !x.static)
+	case c.Kind == ast.KindTrait:
+		method := x.method
+		for e := x; method == nil && e.enclosing != nil; e = e.enclosing {
+			method = e.enclosing.method
+		}
+		seen := map[string]bool{}
+		var users []string
+		var walk func(t *program.Class)
+		walk = func(t *program.Class) {
+			if seen[strings.ToLower(t.Name)] {
+				return
+			}
+			seen[strings.ToLower(t.Name)] = true
+			for _, u := range x.p().TraitUsers(t.Name) {
+				u.Signature()
+				switch {
+				case method != nil && !runsBody(u, method):
+				case u.Kind == ast.KindTrait:
+					walk(u)
+				default:
+					users = append(users, u.Name)
+				}
+			}
+		}
+		walk(c)
+		return types.CalledFromTrait(x.p(), c.Name, users, !x.static)
+	}
+	return types.CalledFrom(x.p(), c.Name, !x.static)
 }
 
 // subtract is types.Subtract with enums expanded into their cases first, so
@@ -2650,7 +3029,11 @@ func (x *fnCtx) calleeOf(e ast.Expr, env *state) (callee, bool) {
 					classes = []*program.Class{x.class}
 				}
 			case "parent":
-				if x.class != nil {
+				if x.inTraitBody() {
+					saved := x.c.mark()
+					classes = x.traitParents(n.S)
+					x.c.rollback(saved) // the call reports it
+				} else if x.class != nil {
 					if pc := x.class.ParentClass(); pc != nil {
 						classes = []*program.Class{pc}
 					}
@@ -2777,22 +3160,26 @@ func (x *fnCtx) applyAsserts(ce callee, env *state) (then, els *state) {
 			continue
 		}
 		cur := x.pathType(target, env)
-		narrowed := types.Intersect(cur, t, x.p())
-		if a.Exact {
-			narrowed = t
-		}
-		subtracted := x.subtract(cur, t, x.p())
-		if a.Negated {
-			narrowed, subtracted = subtracted, narrowed
+		// PHP's type of a variable a docblock refines is narrowed by the
+		// tag too, as PHPStan narrows the native type by what an assertion
+		// specifies: `assertPositive($v)` makes PHP's int an int<1, max>.
+		narrow := func(m types.Type) types.Type {
+			if a.Negated {
+				return x.subtract(m, t, x.p())
+			}
+			if a.Exact {
+				return t
+			}
+			return types.Intersect(m, t, x.p())
 		}
 		switch {
 		case a.IfTrue:
-			x.narrowPath(then, target, narrowed, true)
+			x.narrowPathWith(then, target, cur, narrow, true)
 		case a.IfFalse:
-			x.narrowPath(els, target, narrowed, true)
+			x.narrowPathWith(els, target, cur, narrow, true)
 		default:
-			x.narrowPath(then, target, narrowed, true)
-			x.narrowPath(els, target, narrowed, true)
+			x.narrowPathWith(then, target, cur, narrow, true)
+			x.narrowPathWith(els, target, cur, narrow, true)
 		}
 	}
 	return then, els
