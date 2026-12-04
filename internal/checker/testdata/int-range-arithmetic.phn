@@ -513,3 +513,17 @@ final class Countdown
         if (self::$shared === null) { echo 4; }
     }
 }
+
+// A static property's message names the type it is declared, and not the
+// one a step left it.
+final class Tally
+{
+    /** @var int<0, max> */
+    public static int $seen = 0;
+
+    public static function back(): void
+    {
+        self::$seen++;
+        self::$seen -= 3; // want P2201 "property IntRangeArithmetic\Tally::$seen (int<0, max>) does not accept int<-2, max>"
+    }
+}

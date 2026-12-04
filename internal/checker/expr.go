@@ -4103,12 +4103,14 @@ func (x *fnCtx) assignFrom(value ast.Expr, target ast.Expr, vt types.Type, env *
 	case *ast.PropertyFetch:
 		x.assignProperty(t, vt, env, span, value)
 	case *ast.StaticPropertyFetch:
-		pt, pr := x.staticPropertyFetch(t, env)
+		// The message names the type the property is declared, which the
+		// value is held to, and not the one a step or a test left it.
+		_, pr := x.staticPropertyFetch(t, env)
 		if pr != nil && !types.IsAcceptable(vt, pr.Type, x.p()) {
 			if why, rel, ok := x.rewrittenWhy(value, vt, pr.Type, env, false); ok {
-				x.c.reportRelated(span, P2201, rel, "property %s::$%s (%s) does not accept %s: %s", pr.Class.Name, pr.Name, x.typeName(pt), x.typeName(vt), why)
+				x.c.reportRelated(span, P2201, rel, "property %s::$%s (%s) does not accept %s: %s", pr.Class.Name, pr.Name, x.typeName(pr.Type), x.typeName(vt), why)
 			} else {
-				x.c.reportUnfit(x.given(value), vt, pr.Type, span, P2201, nil, "property %s::$%s (%s) does not accept %s", pr.Class.Name, pr.Name, x.typeName(pt), x.typeName(vt))
+				x.c.reportUnfit(x.given(value), vt, pr.Type, span, P2201, nil, "property %s::$%s (%s) does not accept %s", pr.Class.Name, pr.Name, x.typeName(pr.Type), x.typeName(vt))
 			}
 		}
 		if key, ok := x.pathKey(t); ok {
