@@ -609,6 +609,11 @@ var checkerAlone = map[string][]struct {
 	},
 	"shapes-held.phn": {{P2103, []int{137, 499, 505}, notToldApartYet, "a general array and longer tuples given as variables their functions name several times: " +
 		"the proof is the parameter's only occurrence"}},
+	"int-range-arithmetic.phn": {
+		{P2402, []int{437, 441}, notToldApartYet, "the counter of a for loop counting down, after the loop: what its failing condition leaves of it, " +
+			"int<min, -1> and int<min, 0>, which PHPStan joins with the value the counter started with, an int. The loop's flow is no proof"},
+		{P2401, []int{437, 441}, notToldApartYet, "the same, the code under the test"},
+	},
 	"untouched.phn": {
 		{P2402, []int{197}, notToldApartYet, "is_float() on a power to -1, a float always; PHPStan has a benevolent (float|int) there and says nothing"},
 		{P2301, []int{271, 272}, notToldApartYet, "`**` on a string parameter named twice, where PHPStan learns nothing between the two: the price of proving by the only occurrence"},

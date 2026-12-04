@@ -1384,7 +1384,7 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 	if once {
 		after = x.leftAfterOnce(test, after)
 	}
-	*env = *x.forExit(after, beforeStep, test, once, init)
+	*env = *x.forExit(s, after, beforeStep, test, once, init)
 }
 
 // forExit is the state after a for loop, after, joined with what PHPStan
@@ -1397,7 +1397,14 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 // is left by its condition too. PHPStan joins the initialisation's state
 // of every variable there, `for ($x = $n; $x !== null; …)` leaving a
 // ?Node; the checker keeps the null of the others.
-func (x *fnCtx) forExit(after, beforeStep *state, test func(*state) (t, f *state), once bool, init *state) *state {
+//
+// Of the counter of the one shape forCounter names, a comparison with an
+// integer literal, the value it started with is joined as the condition
+// failing on it leaves it: where such a loop does not run, its condition
+// failed on that value. So `for ($y = count($xs) - 1; $y >= 0; $y--)`
+// leaves $y an int<min, -1>, and `$y >= 0` after it is always false, as it
+// is in PHP. Every other loop joins the first value as PHPStan does.
+func (x *fnCtx) forExit(s *ast.For, after, beforeStep *state, test func(*state) (t, f *state), once bool, init *state) *state {
 	back := x.loopBack
 	if back == nil || back.dead || beforeStep == nil || beforeStep.dead {
 		return after
@@ -1411,15 +1418,99 @@ func (x *fnCtx) forExit(after, beforeStep *state, test func(*state) (t, f *state
 	if once || out.dead {
 		return out
 	}
+	counter, lo, hi := x.forCounter(s, init)
 	for k, v := range out.vars {
 		w, ok := init.vars[k]
 		if !ok || !intOnly(v.t) || !intOnly(w.t) {
 			continue
 		}
+		if k == counter {
+			// The first value as the condition failing on it leaves it, of
+			// the type and of PHP's type, which a docblock may leave wider.
+			t, _ := clipInts(w.t, lo, hi)
+			n := w.native
+			if n != nil {
+				n, _ = clipInts(n, lo, hi)
+			}
+			if isNeverType(t) && (n == nil || isNeverType(n)) {
+				continue // the loop runs: its condition holds of the first value
+			}
+			if n != nil && types.Equal(n, t) {
+				n = nil
+			}
+			w.t, w.native = t, n
+		}
 		j := join(&state{vars: map[string]varInfo{k: v}}, &state{vars: map[string]varInfo{k: w}})
 		out.vars[k] = j.vars[k]
 	}
 	return out
+}
+
+// forCounter is the counter of a for loop whose way out is computed with
+// the counter's first value narrowed by the condition failing on it
+// (forExit): a loop whose condition is a single comparison by `<`, `<=`,
+// `>` or `>=`, either way round, of a local variable alone, to which no
+// reference is taken, with an integer literal, under a unary minus or
+// not. Such a loop is left only where that comparison fails, which needs
+// the type of no other expression. "" for every other loop, which is left
+// as PHPStan leaves it: a bound of another kind may have the range a
+// docblock gives, or a narrowing that rests on one. lo and hi are what the
+// condition failing leaves of the counter's integers.
+func (x *fnCtx) forCounter(s *ast.For, env *state) (counter string, lo, hi int64) {
+	if len(s.Cond) != 1 {
+		return "", 0, 0
+	}
+	b, ok := unparen(s.Cond[0]).(*ast.Binary)
+	if !ok {
+		return "", 0, 0
+	}
+	switch b.Op {
+	case token.Kind('<'), token.Kind('>'), token.T_IS_SMALLER_OR_EQUAL, token.T_IS_GREATER_OR_EQUAL:
+	default:
+		return "", 0, 0
+	}
+	for i, sides := range [][2]ast.Expr{{b.Left, b.Right}, {b.Right, b.Left}} {
+		v, ok := sides[0].(*ast.Variable)
+		if !ok || v.Name == "this" || superglobal(v.Name) || x.byRef[v.Name] || x.refTaken[v.Name] {
+			continue
+		}
+		if info, ok := env.get(v.Name); !ok || info.maybe {
+			continue
+		}
+		bound, ok := literalBound(sides[1])
+		if !ok {
+			continue
+		}
+		op := b.Op
+		if i == 1 {
+			op = flipOrdering(op)
+		}
+		if lo, hi, ok := orderingBounds(negateOrdering(op), bound); ok {
+			return v.Name, lo, hi
+		}
+	}
+	return "", 0, 0
+}
+
+// literalBound is the value of an integer literal, `-` before it or not,
+// read from the node.
+func literalBound(e ast.Expr) (types.Int, bool) {
+	negative := false
+	if u, ok := unparen(e).(*ast.Unary); ok && u.Op == token.Kind('-') {
+		negative, e = true, u.Expr
+	}
+	lit, ok := unparen(e).(*ast.IntLit)
+	if !ok {
+		return types.Int{}, false
+	}
+	v, ok := types.IsIntLit(intLitType(lit.Raw))
+	if !ok || negative && v == math.MinInt64 {
+		return types.Int{}, false
+	}
+	if negative {
+		v = -v
+	}
+	return types.Int{Lo: v, Hi: v}, true
 }
 
 // countedLoopOffset records, as the body of `for ($i = 0; $i < count($a);
