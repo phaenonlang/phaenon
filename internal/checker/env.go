@@ -14,10 +14,20 @@ import (
 	"github.com/phaenonlang/phaenon/internal/types"
 )
 
-// varInfo is what the flow analysis knows about one variable.
+// varInfo is what the flow analysis knows about one variable. It is kept
+// to 128 bytes, the largest value a map of strings holds in place: every
+// clone and join of a state copies one per variable, and past that size
+// each copy is an allocation, which made nine nested loops a seventh
+// slower. The two bools sit together for it.
 type varInfo struct {
 	t     types.Type
 	maybe bool // might not be defined on some path
+	// guaranteed says PHP itself guarantees what the variable holds: a
+	// parameter as PHP declares it (native), or a value assigned from
+	// literals, constants of a fixed value and other such variables. Any
+	// other write takes it away, and so does a meet with a way that lacks
+	// it. A loop's entry is decided on such variables alone (entersOnce).
+	guaranteed bool
 	// native is the PHP-declared type behind t when a docblock or a generic
 	// refined it, nil when t is certain. Impossibility diagnostics (an
 	// instanceof that is always true, a === that is always false) need both
@@ -29,18 +39,17 @@ type varInfo struct {
 	// PHPStan's conditional expressions do. Dropped when the variable or
 	// one the condition narrowed is assigned again.
 	conds []condHolder
-	// guaranteed says PHP itself guarantees what the variable holds: a
-	// parameter as PHP declares it (native), or a value assigned from
-	// literals, constants of a fixed value and other such variables. Any
-	// other write takes it away, and so does a meet with a way that lacks
-	// it. A loop's entry is decided on such variables alone (entersOnce).
-	guaranteed bool
 	// rewritten is the write that made a value of a type parameter bounded
 	// by an array the array written (assignIndex): the variable holds no
 	// value of the parameter's type since, and a finding where that type
 	// is expected says where it stopped being one. An assignment of the
 	// whole variable forgets it, as it forgets the rest.
 	rewritten *paramWrite
+	// callNative is what PHP guarantees a call of the closure the variable
+	// holds returns, where it differs from the closure's return type
+	// (flow.go): the closure literal assigned it gave it, any other write
+	// takes it away.
+	callNative types.Type
 	// found is the type the variable had right after a test of its
 	// truthiness: while it still has that type, the value is the one the
 	// test found truthy or falsy, and the same test again is decided by
@@ -603,6 +612,32 @@ func joinNative(a, b varInfo) types.Type {
 	return types.MakeUnion(na, nb)
 }
 
+// joinCallNative is what PHP guarantees a call of the closure a variable
+// holds returns where two ways meet: what either way says, the closure's
+// return type where one way says nothing (varInfo.callNative).
+func joinCallNative(a, b varInfo) types.Type {
+	if a.callNative == nil && b.callNative == nil {
+		return nil
+	}
+	return types.MakeUnion(callReturn(a), callReturn(b))
+}
+
+// callReturn is what PHP guarantees a call of the closure v holds returns.
+func callReturn(v varInfo) types.Type {
+	if v.callNative != nil {
+		return v.callNative
+	}
+	var out []types.Type
+	for _, m := range types.Members(v.t) {
+		if c, ok := m.(types.Callable); ok && c.Return != nil {
+			out = append(out, c.Return)
+		} else {
+			out = append(out, types.TMixed)
+		}
+	}
+	return types.MakeUnion(out...)
+}
+
 // narrowNative narrows the native type along with the refined one; a
 // native type the narrowing leaves nothing of, or equal to the refined
 // type, marks the variable certain.
@@ -844,7 +879,7 @@ func join(a, b *state) *state {
 	for k, va := range a.vars {
 		if vb, ok := b.vars[k]; ok {
 			n.vars[k] = varInfo{t: joinTypes(va.t, vb.t), maybe: va.maybe || vb.maybe, native: joinNative(va, vb), conds: joinConds(va.conds, vb.conds),
-				guaranteed: va.guaranteed && vb.guaranteed, rewritten: earlierWrite(va.rewritten, vb.rewritten)}
+				guaranteed: va.guaranteed && vb.guaranteed, rewritten: earlierWrite(va.rewritten, vb.rewritten), callNative: joinCallNative(va, vb)}
 			if va.held != nil && vb.held != nil {
 				info := n.vars[k]
 				info.held = types.MakeUnion(va.held, vb.held)
