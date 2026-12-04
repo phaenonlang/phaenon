@@ -1261,10 +1261,22 @@ func (x *fnCtx) foreach(s *ast.Foreach, env *state) {
 	}
 	after := x.fixpoint(env, func(head *state) (*state, *state) {
 		exit := head.clone()
+		// What PHP's view of the iterable yields, nil where it is the
+		// checker's.
+		var nk, nv types.Type
+		if nit := x.guaranteedOf(s.Expr, head); nit != nil {
+			if ik, iv, ok := types.IterableKV(nit, x.p()); ok {
+				nk, nv = ik, iv
+			}
+		}
 		if s.Key != nil {
 			x.bind(nil, s.Key, k, head, s.Key.Span())
 		}
-		x.bind(nil, s.Value, v, head, s.Value.Span())
+		if lit, isPattern := s.Value.(*ast.ArrayLit); isPattern {
+			x.destructure(lit, v, head, s.Value.Span(), nil, nv)
+		} else {
+			x.bind(nil, s.Value, v, head, s.Value.Span())
+		}
 		if s.Key != nil {
 			// `$xs[$k]` is an offset the iteration found: a write to it
 			// replaces a value, so a list stays a list (PHPStan's
@@ -1273,16 +1285,12 @@ func (x *fnCtx) foreach(s *ast.Foreach, env *state) {
 				head.setPath(key, v)
 			}
 		}
-		if nit := x.guaranteedOf(s.Expr, head); nit != nil {
-			// The loop variables hold what PHP's view of the iterable yields.
-			if nk, nv, ok := types.IterableKV(nit, x.p()); ok {
-				if kv, isVar := s.Key.(*ast.Variable); isVar {
-					head.setNative(kv.Name, nk)
-				}
-				if vv, isVar := s.Value.(*ast.Variable); isVar {
-					head.setNative(vv.Name, nv)
-				}
-			}
+		// The loop variables hold what PHP's view of the iterable yields.
+		if kv, isVar := s.Key.(*ast.Variable); isVar && nk != nil {
+			head.setNative(kv.Name, nk)
+		}
+		if vv, isVar := s.Value.(*ast.Variable); isVar && nv != nil {
+			head.setNative(vv.Name, nv)
 		}
 		// `foreach (array_keys($r) as $k)`: `$r[$k]` is there, as PHPStan
 		// has it.
@@ -2015,6 +2023,7 @@ func (x *fnCtx) returnStmt(s *ast.Return, env *state) {
 		expected = x.generatorReturn()
 	}
 	t := x.expr(s.Expr, env, expected)
+	x.returnNatives = append(x.returnNatives, x.guaranteedOr(s.Expr, t, env))
 	if declared != nil && s.Expr != nil {
 		native := x.nativeOf(s.Expr, env)
 		guaranteed := native != nil
@@ -2677,6 +2686,13 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 			continue
 		}
 		cenv.set(u.Var.Name, info.t)
+		// What PHP guarantees of the value, and what a test found of it, go
+		// with it (flow.go): the closure holds the value captured, as
+		// PHPStan's native type of it inside is the one narrowed outside.
+		v := cenv.vars[u.Var.Name]
+		v.found, v.foundTruth, v.held, v.callNative = info.found, info.foundTruth, info.held, info.callNative
+		cenv.vars[u.Var.Name] = v
+		cenv.setNative(u.Var.Name, info.native)
 		capturePaths(u.Var.Name)
 	}
 	for k, t := range env.paths {
@@ -2700,7 +2716,7 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 		c.trackNever = refFirst(e)
 		var end *state
 		exits = c.fixpoint(cenv, func(head *state) (*state, *state) {
-			c.returnTypes = nil
+			c.returnTypes, c.returnNatives = nil, nil
 			c.returnEnvs = nil
 			c.neverEnvs = nil
 			c.yieldKeys, c.yieldValues = nil, nil
@@ -2764,6 +2780,20 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 	} else {
 		ret = refinedReturn(ret, c.returnTypes, c.generator, cenv.dead, x.p())
 	}
+	// What PHP guarantees a call returns: what it guarantees of the values
+	// returned, within the declared type (flow.go).
+	var native types.Type
+	switch {
+	case c.generator || len(c.returnNatives) == 0:
+	case c.returnType != nil:
+		native = refinedReturn(c.returnType, c.returnNatives, false, cenv.dead, x.p())
+	default:
+		native = types.MakeUnion(c.returnNatives...)
+		if !cenv.dead {
+			native = types.Nullable(native)
+		}
+	}
+	x.noteCallNative(e, native, ret)
 	return types.Callable{Closure: true, HasSig: true, Params: cps, Return: ret}
 }
 
@@ -2861,6 +2891,11 @@ func (x *fnCtx) arrowFunc(e *ast.ArrowFunc, env *state, expected types.Type) typ
 	} else {
 		ret = bt
 	}
+	native := c.guaranteedOr(e.Body, bt, cenv)
+	if c.returnType != nil {
+		native = refinedReturn(c.returnType, []types.Type{native}, false, false, x.p())
+	}
+	x.noteCallNative(e, native, ret)
 	return types.Callable{Closure: true, HasSig: true, Params: cps, Return: ret}
 }
 
@@ -3145,17 +3180,22 @@ func (x *fnCtx) match(e *ast.Match, env *state, expected types.Type) types.Type 
 			}
 			armEnv = joinAll(thens...)
 		} else {
-			var ts []types.Type
+			var ts, pts []types.Type
 			impossible := false
 			for _, cond := range arm.Conds {
 				ct := x.expr(cond, armEnv, nil)
+				pts = append(pts, x.guaranteedOr(cond, ct, armEnv))
 				if !types.IsMixed(subject) && !types.IsMixed(ct) && !types.Overlaps(subject, ct, x.p()) && !x.traitTyped(subject) && !x.traitTyped(ct) {
-					if bytesAgainstText(subject, ct) {
+					switch {
+					case bytesAgainstText(subject, ct):
 						// Both are PHP strings, which may hold the same
 						// bytes: the arm can match, and the finding is
 						// that binary data meets text (strings.md §2).
 						x.report(cond.Span(), P2305, "match arm %s on %s compares binary data with text, which may still hold the same bytes: %s", x.typeName(ct), x.typeName(subject), convertBytesHint(e.Subject, subject, cond))
-					} else {
+					case !x.nativeOverlap(e.Subject, subject, cond, ct, armEnv):
+						// Decided by what PHP guarantees of both, as PHPStan
+						// decides it (match.alwaysFalse) by the native types;
+						// a docblock alone rules the arm out for the flow.
 						x.report(cond.Span(), P2305, "match arm %s can never match %s", x.typeName(ct), x.typeName(subject))
 					}
 					impossible = true
@@ -3165,7 +3205,16 @@ func (x *fnCtx) match(e *ast.Match, env *state, expected types.Type) types.Type 
 			ct := types.MakeUnion(ts...)
 			// An arm that cannot match is reported, not narrowed to never.
 			if !impossible {
-				x.narrowPath(armEnv, e.Subject, types.Intersect(remaining, ct, x.p()), false)
+				// PHP's type of the subject is narrowed by what PHP
+				// guarantees of the arm's values, as PHPStan narrows the
+				// native type: after a match with no default arm the
+				// subject is one of them, and an arm PHP knows as any int,
+				// a docblock's positive-int, narrows nothing.
+				var nt types.Type
+				if native := x.nativeVar(e.Subject, armEnv); native != nil {
+					nt = types.Intersect(native, types.MakeUnion(pts...), x.p())
+				}
+				x.narrowPathNative(armEnv, e.Subject, types.Intersect(remaining, ct, x.p()), nt, false)
 				var thens []*state
 				for _, cond := range arm.Conds {
 					if t := x.testedArm(armEnv, e.Subject, cond); t != nil {

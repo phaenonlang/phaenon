@@ -973,6 +973,13 @@ type fnCtx struct {
 	// loopCond is set while a loop condition is evaluated: `while (true)`
 	// is idiomatic there and not an always-true finding.
 	loopCond bool
+	// flowNatives is what PHP guarantees of each expression that carries
+	// other values on, a ternary, a match, an array literal, a closure's
+	// call, typed last, where it differs from the type inferred
+	// (flow.go): phpType reads it. callNatives is what PHP guarantees a
+	// closure or an arrow function returns, by the literal.
+	flowNatives map[ast.Expr]types.Type
+	callNatives map[ast.Expr]types.Type
 	// lastCond is set while the last condition of an if/elseif chain is
 	// read, the last elseif with no else or one that only throws: 1, or -1
 	// under a `!`, while the expression read is the whole condition, 0
@@ -988,8 +995,10 @@ type fnCtx struct {
 	// and function; any other parameter met in a callee's signature is
 	// foreign and gets inferred at the call (as PHPStan does).
 	inScope map[string]bool
-	// returnTypes collects inferred return types of closures without a declaration.
-	returnTypes []types.Type
+	// returnTypes collects inferred return types of closures without a declaration;
+	// returnNatives what PHP guarantees of each value returned (flow.go).
+	returnTypes   []types.Type
+	returnNatives []types.Type
 	// yieldKeys and yieldValues collect what a generator closure yields:
 	// its Generator<K, V, mixed, R> is inferred from them, as its return
 	// type is from its returns.

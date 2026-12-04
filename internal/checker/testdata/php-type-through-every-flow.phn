@@ -1,0 +1,180 @@
+namespace PhpTypeThroughEveryFlow;
+
+// A value a docblock refines keeps what PHP guarantees of it wherever it is
+// carried on: a ternary's way, `?:`, a match arm, an array literal and its
+// offset, a destructuring, an assignment used as a value, a closure's use
+// and call, an arrow function's call. A comparison or a test of it is
+// decided by that type, as PHPStan decides it by the native type with
+// treatPhpDocTypesAsCertain off; a function with no PHP return type
+// guarantees nothing. A value of parts PHP guarantees, count(), strlen(),
+// literals, decides the same tests. Plain PHP, so that PHPStan reads this
+// file as written.
+
+final class Img
+{
+    /** @return array{positive-int, positive-int} */
+    public function size(): array
+    {
+        return [1, 1];
+    }
+
+    /** @return array{int<0, max>, int<0, max>} */
+    public function measured(string $s): array
+    {
+        return [strlen($s), strlen($s)];
+    }
+}
+
+/** @return positive-int */
+function undeclared()
+{
+    return 1;
+}
+
+/**
+ * @param positive-int $p
+ * @param non-empty-list<int> $xs
+ * @param list<int> $ys
+ */
+function flows(int $p, array $xs, array $ys, bool $c, string $s, Img $img): void
+{
+    $t = $c ? $p : 1;
+    if ($t > 0) { echo 1; }
+    $tc = $c ? strlen($s) : 1;
+    if ($tc >= 0) { echo 2; } // want P2402 "between int<0, max> and 0 is always true"
+    $e = $p ?: 1;
+    if ($e > 0) { echo 3; }
+    $m = match ($c) { true => $p, false => 1 };
+    if ($m > 0) { echo 4; }
+    $mc = match ($c) { true => count($ys), false => 1 };
+    if ($mc < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    $a = [$p, 2];
+    if ($a[0] > 0) { echo 5; }
+    $ac = [strlen($s), 2];
+    if ($ac[0] < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    [$w, $h] = $img->size();
+    if ($w > 0) { echo 7; }
+    [$u, $v] = [$p, strlen($s)];
+    if ($u > 0) { echo 8; }
+    if ($v < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    foreach ([[$p, count($ys)]] as [$f1, $f2]) {
+        if ($f1 > 0) { echo 9; }
+        if ($f2 < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    }
+    if (($x = $p) > 0) { echo $x; }
+    if (($y = count($ys)) < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    if (undeclared() > 0) { echo 10; }
+    $cl = function () use ($p, $s): void {
+        if ($p > 0) { echo 11; }
+        if (strlen($s) < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    };
+    $cl();
+    $ar = fn (): int => $p;
+    if ($ar() > 0) { echo 12; }
+    $ar2 = fn () => count($ys);
+    if ($ar2() < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    $ys2 = $c ? $xs : $xs;
+    if ($ys2) { echo 13; }
+    $zs = [...$xs];
+    if ($zs) { echo 14; }
+    $ms = match ($c) { true => $xs, false => $xs };
+    if ($ms) { echo 15; }
+    $lit = [$xs];
+    if ($lit) { echo 16; } // want P2402 "always true (list{array})"
+    $q = match ($p) { 0 => 'z', default => 'o' };
+    echo $q;
+}
+
+/** @param positive-int $p */
+function narrowedClosure(int $p): void
+{
+    $g = fn (): int => $p;
+    if (is_callable($g)) { // want P2402 "is_callable() on Closure(): int<1, max> is always true"
+        if ($g() > 0) { echo 1; }
+    }
+}
+
+/**
+ * @param int<0, max> $x
+ * @param positive-int $limit
+ */
+function armOfADocblock(int $x, int $limit): string
+{
+    $r = match ($x) { // want P2304 "match does not handle int<1, max>"
+        $limit => 'at',
+        0 => 'zero',
+    };
+    if ($x >= 0) { echo 1; }
+    return $r;
+}
+
+/** @param list<int> $xs */
+function closureCalls(array $xs, bool $c): void
+{
+    $size = function () use ($xs): int {
+        return count($xs);
+    };
+    if ($size() >= 0) { echo 1; } // want P2402 "between int<0, max> and 0 is always true"
+    $len = fn (): int => count($xs);
+    if ($len() < 0) { return; } // want P2402 "between int<0, max> and 0 is always false", P2401
+    $five = function (): int {
+        return 5;
+    };
+    if ($five() === 4) { return; } // want P2305 "between 5 and 4 is always false"
+    $tmp = $c ? count($xs) : null;
+    $v = $tmp ?? count($xs);
+    echo match ($v) { -1 => 1, default => 2 }; // want P2305 "match arm -1 can never match int<0, max>"
+}
+
+/** @phpstan-assert positive-int $n */
+function assertPositive(int $n): void
+{
+    if ($n < 1) {
+        throw new \InvalidArgumentException();
+    }
+}
+
+/**
+ * @param int<0, max> $a
+ * @param 7 $d
+ * @param true $t
+ */
+function testsOfADocblock(int $a, int $d, bool $t): void
+{
+    assertPositive($a);
+    if ($a > 0) { echo 1; } // want P2402 "between int<1, max> and 0 is always true"
+    if ($d === 7) { echo 2; }
+    if ($d) { echo 3; } // want P2402 "always true (7)"
+    if ($t === true) { echo 4; }
+    if (!$t) { echo 5; }
+}
+
+/** @param positive-int $p */
+function heredocKeys(int $p): void
+{
+    $a = [<<<KEY
+        w
+        KEY => $p, 'h' => 2];
+    if ($a['w'] > 0) { echo 1; }
+    if ($a['h'] > 1) { echo 2; } // want P2402 "between 2 and 1 is always true"
+}
+
+final class Row
+{
+    const TOTAL = 'total';
+    const DONE = 'done';
+
+    /**
+     * @param list<int> $items
+     * @param positive-int $p
+     */
+    public static function keyedByConstants(array $items, int $p): void
+    {
+        $row = [self::TOTAL => count($items), self::DONE => 0, '12' => $p, true => $p];
+        if ($row[self::TOTAL] >= 0) { echo 1; } // want P2402 "between int<0, max> and 0 is always true"
+        if ($row[self::DONE] > 0) { return; } // want P2402 "between 0 and 0 is always false", P2401
+        if ($row[12] > 0) { echo 2; }
+        if ($row[1] > 0) { echo 3; }
+        if (is_int($row[12])) { echo 4; }
+    }
+}

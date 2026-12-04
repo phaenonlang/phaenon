@@ -1190,11 +1190,14 @@ func keyOrArrayKey(k types.Type) types.Type {
 }
 
 // dynamicCall types $f(...), (expr)(...), [$o, 'm'](...).
-func (x *fnCtx) dynamicCall(e *ast.Call, env *state, expected types.Type) types.Type {
+func (x *fnCtx) dynamicCall(e *ast.Call, env *state, expected types.Type) (result types.Type) {
 	ct := x.expr(e.Callee, env, nil)
 	if e.Args != nil && e.Args.FirstClassCallable {
 		return ct
 	}
+	// What PHP guarantees the closure returns (flow.go).
+	native := x.calleeNative(e.Callee, env)
+	defer func() { x.noteFlow(e, native, result) }()
 	if types.IsMixed(ct) {
 		x.unknownCallee(e)
 		x.argsOnly(e.Args, env)

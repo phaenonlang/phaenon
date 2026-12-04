@@ -349,7 +349,8 @@ func (x *fnCtx) narrowPath(env *state, e ast.Expr, t types.Type, define bool) {
 		if ok && info.found != nil && types.Equal(info.found, info.t) {
 			found = t
 		}
-		env.vars[p.Name] = varInfo{t: t, maybe: ok && info.maybe && !define, native: narrowNative(info.native, t, x.p()), conds: info.conds, guaranteed: info.guaranteed, rewritten: info.rewritten, found: found, foundTruth: info.foundTruth, held: info.held}
+		env.vars[p.Name] = varInfo{t: t, maybe: ok && info.maybe && !define, native: narrowNative(info.native, t, x.p()), conds: info.conds, guaranteed: info.guaranteed, rewritten: info.rewritten, found: found, foundTruth: info.foundTruth, held: info.held,
+			callNative: info.callNative}
 		if ok {
 			env.applyConds(p.Name, t, x.p())
 		}
@@ -1447,7 +1448,18 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 			// documented int<1, max> leaves PHP's int as it was.
 			x.narrowPathWith(then, target, targetT, func(t types.Type) types.Type { return types.Intersect(t, other, x.p()) }, true)
 			if types.IsSubtype(other, boundsOf(targetT), x.p()) {
-				x.narrowPathWith(els, target, targetT, func(t types.Type) types.Type { return x.subtract(t, other, x.p()) }, false)
+				// Of a value the docblock's type gives as the int, string,
+				// float or enum case compared with, nothing of PHP's type is
+				// left where the identity fails, as PHPStan has it: under
+				// `@param 7 $d` over `int $d`, after `if ($d === 7) {}` PHP's
+				// type is 7. Of true, false and null it keeps the rest.
+				gone := strict && leavesNothing(other) && isNeverType(x.subtract(targetT, other, x.p()))
+				x.narrowPathWith(els, target, targetT, func(t types.Type) types.Type {
+					if gone {
+						return types.TNever
+					}
+					return x.subtract(t, other, x.p())
+				}, false)
 			} else {
 				x.narrowPath(els, target, x.subtract(targetT, other, x.p()), false)
 			}
@@ -1967,6 +1979,18 @@ func (x *fnCtx) rangeNarrow(env *state, target ast.Expr, t, bound types.Type, op
 	if narrowed {
 		x.narrowPath(env, target, out, false)
 	}
+}
+
+// leavesNothing reports a literal of which PHPStan leaves nothing of the
+// native type where an identity with it fails, the docblock's type being
+// that literal: an int, a string, a float or an enum case, not true, false
+// or null, of which it keeps the rest of the type.
+func leavesNothing(t types.Type) bool {
+	switch t.(type) {
+	case types.Int, types.StringLit, types.FloatLit, types.EnumCase:
+		return true
+	}
+	return false
 }
 
 // comparedAway is what PHPStan takes from a value `$x op b` holds of
@@ -2816,22 +2840,26 @@ func (x *fnCtx) applyAsserts(ce callee, env *state) (then, els *state) {
 			continue
 		}
 		cur := x.pathType(target, env)
-		narrowed := types.Intersect(cur, t, x.p())
-		if a.Exact {
-			narrowed = t
-		}
-		subtracted := x.subtract(cur, t, x.p())
-		if a.Negated {
-			narrowed, subtracted = subtracted, narrowed
+		// PHP's type of a variable a docblock refines is narrowed by the
+		// tag too, as PHPStan narrows the native type by what an assertion
+		// specifies: `assertPositive($v)` makes PHP's int an int<1, max>.
+		narrow := func(m types.Type) types.Type {
+			if a.Negated {
+				return x.subtract(m, t, x.p())
+			}
+			if a.Exact {
+				return t
+			}
+			return types.Intersect(m, t, x.p())
 		}
 		switch {
 		case a.IfTrue:
-			x.narrowPath(then, target, narrowed, true)
+			x.narrowPathWith(then, target, cur, narrow, true)
 		case a.IfFalse:
-			x.narrowPath(els, target, narrowed, true)
+			x.narrowPathWith(els, target, cur, narrow, true)
 		default:
-			x.narrowPath(then, target, narrowed, true)
-			x.narrowPath(els, target, narrowed, true)
+			x.narrowPathWith(then, target, cur, narrow, true)
+			x.narrowPathWith(els, target, cur, narrow, true)
 		}
 	}
 	return then, els
