@@ -273,6 +273,14 @@ func (pr *printer) print(t Type, nested bool) {
 		}
 		b.WriteString(quoteString(v))
 	case ClassString:
+		// callable&class-string, as PHPStan writes the one is_callable()
+		// found callable.
+		if t.Callable {
+			if nested {
+				b.WriteString("(")
+			}
+			b.WriteString("callable&")
+		}
 		if pr.phaenon {
 			b.WriteString("class")
 		} else {
@@ -282,6 +290,9 @@ func (pr *printer) print(t Type, nested bool) {
 			b.WriteString("<")
 			pr.print(t.Of, false)
 			b.WriteString(">")
+		}
+		if t.Callable && nested {
+			b.WriteString(")")
 		}
 	case Array:
 		switch {

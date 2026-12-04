@@ -236,19 +236,27 @@ func (x *fnCtx) exprStmt(s *ast.ExprStmt, env *state) {
 		return
 	}
 	vt := x.expr(assign.Value, env, declared)
-	// A literal value must fit the tag; any other value's PHP type must be
-	// narrowed by it, never widened or contradicted (PHPStan's
-	// varTag.nativeType), unless the tag narrows a refinement that leaves
-	// PHP's type (refinesOutside).
+	// A value written out must have something in common with the tag;
+	// any other value's PHP type must be narrowed by it, never widened or
+	// contradicted (PHPStan's varTag.nativeType), unless the tag narrows a
+	// refinement that leaves PHP's type (refinesOutside).
 	native := x.nativeOf(assign.Value, env)
 	guaranteed := native != nil // else the inferred type stands in, whose ranges PHP may not keep
 	if native == nil {
 		native = vt
 	}
 	switch {
-	case isLiteralExpr(assign.Value):
-		if !types.IsAcceptable(vt, declared, x.p()) {
-			x.report(s.S, P2212, "@var %s does not accept the assigned %s", x.typeName(declared), x.typeName(vt))
+	case varTagLiteral(assign.Value):
+		if !x.varTagMeets(assign.Value, native, declared) {
+			x.report(s.S, P2212, "@var %s does not accept the assigned %s", x.typeName(declared), x.typeName(native))
+		}
+	case isNewExpr(assign.Value) || isClassConstExpr(assign.Value):
+		held := vt
+		if isNewExpr(assign.Value) {
+			held = withoutTypeArgs(vt, true) // the class of a `new`, which PHP guarantees
+		}
+		if !x.varTagHolds(held, declared, 0) {
+			x.report(s.S, P2212, "@var %s is not a subtype of the assigned %s", x.typeName(declared), x.typeName(vt))
 		}
 	case !types.IsMixed(native) && !types.IsSubtype(declared, withoutTypeArgs(native, guaranteed), x.p()) && !refinesOutside(declared, vt, native, guaranteed, x.p()):
 		x.report(s.S, P2212, "@var %s is not a subtype of the assigned %s", x.typeName(declared), x.typeName(native))
@@ -363,9 +371,208 @@ func withoutTypeArgs(t types.Type, guaranteed bool) types.Type {
 	})
 }
 
+// varTagLiteral reports a value a @var tag above it only has to share a
+// value with, as PHPStan's VarTagTypeRuleHelper reads an array literal, a
+// constant fetch (null, true, false, a named constant) and a scalar
+// written out (a number, a string, a magic constant): so that `/** @var
+// string|null $last */ $last = null;` passes and `@var int` over 'x' does
+// not. `-1` is no scalar to PHPStan, but a constant value that it holds to
+// the same. A class's constant and `new` are held to their type by
+// varTagHolds, any other value to its PHP type, which the tag must narrow.
+func varTagLiteral(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Paren:
+		return varTagLiteral(e.Expr)
+	case *ast.ArrayLit, *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.InterpolatedString, *ast.MagicConst, *ast.ConstFetch, *ast.Name:
+		return true
+	case *ast.Unary:
+		switch e.Expr.(type) {
+		case *ast.IntLit, *ast.FloatLit:
+			return e.Op == token.Kind('-') || e.Op == token.Kind('+')
+		}
+	}
+	return false
+}
+
+// varTagMeets reports a tag that may share a value with the type t of a
+// value written out (varTagLiteral), as PHPStan asks of it: `[]` is any
+// array, so that `@var non-empty-list<int>` over it passes too, and any
+// other array literal is compared as mayHold compares it.
+func (x *fnCtx) varTagMeets(value ast.Expr, t, declared types.Type) bool {
+	if a, ok := unparen(value).(*ast.ArrayLit); ok && len(a.Items) == 0 {
+		t = types.TArray
+	}
+	return x.mayHold(t, declared)
+}
+
+// isNewExpr reports `new Foo(…)`, parentheses aside.
+func isNewExpr(e ast.Expr) bool {
+	_, ok := unparen(e).(*ast.New)
+	return ok
+}
+
+// isClassConstExpr reports `Foo::BAR`, `Suit::Hearts` and `Foo::class`.
+func isClassConstExpr(e ast.Expr) bool {
+	_, ok := unparen(e).(*ast.ClassConstFetch)
+	return ok
+}
+
+// varTagHolds reports a tag over a value of type t that PHPStan's
+// isValidSuperType takes, the check of `new` (its type arguments left
+// out) and of a class's constant: t and the tag both iterable, the tag
+// one t may hold (mayHold) whose values those of t hold in turn, by the
+// same rule one level down, so that `@var \IteratorAggregate<int, User>`
+// over a collection of users passes and the bare `@var
+// \IteratorAggregate`, whose values are mixed, does not; otherwise a
+// constant value at the top, a number, a string, a constant array, that
+// may hold the tag, and anything else, an enum's case among them, a type
+// the tag narrows.
+func (x *fnCtx) varTagHolds(t, declared types.Type, depth int) bool {
+	h := x.p()
+	if s, ok := t.(types.Shape); ok && len(s.Entries) == 0 {
+		return x.mayHold(types.TArray, declared)
+	}
+	v, iterable := x.iterableValue(t)
+	dv, tagIterable := x.iterableValue(declared)
+	if iterable && tagIterable {
+		if !x.mayHold(t, declared) {
+			return false
+		}
+		if depth >= 4 || types.Equal(t, v) || types.Equal(declared, dv) {
+			return types.IsSubtype(dv, v, h)
+		}
+		return x.varTagHolds(v, dv, depth+1)
+	}
+	if depth == 0 && constantValue(t) {
+		return x.mayHold(t, declared)
+	}
+	return types.IsSubtype(declared, t, h)
+}
+
+// iterableValue is the type of t's values, where t is iterable; an
+// intersection is where one of its types is, its values those of each
+// such type together, as PHPStan reads `\IteratorAggregate<int, User>&\Countable`.
+func (x *fnCtx) iterableValue(t types.Type) (types.Type, bool) {
+	in, ok := t.(types.Intersection)
+	if !ok {
+		_, v, ok := types.IterableKV(t, x.p())
+		return v, ok
+	}
+	var value types.Type
+	for _, m := range in.Types {
+		if _, v, ok := types.IterableKV(m, x.p()); ok {
+			if value == nil {
+				value = v
+			} else {
+				value = types.Intersect(value, v, x.p())
+			}
+		}
+	}
+	return value, value != nil
+}
+
+// constantValue reports a type of one value: a number, a string, a bool,
+// null or an array of such entries.
+func constantValue(t types.Type) bool {
+	switch t := t.(type) {
+	case types.Null, types.BoolLit, types.FloatLit, types.StringLit:
+		return true
+	case types.Int:
+		return t.Lo == t.Hi
+	case types.Shape:
+		return !t.Unsealed && !slices.ContainsFunc(t.Entries, func(e types.ShapeEntry) bool { return e.Optional || !constantValue(e.Type) })
+	}
+	return false
+}
+
+// mayHold reports a type t PHPStan takes for maybe a supertype of the tag:
+// one of the tag's union or intersection, one of t's union. An array
+// shape is compared entry by entry with a shape, every key of t one the
+// tag has (or an unsealed tag may have) and its value one that may hold
+// the tag's, and with any other array by the keys and the values of t
+// together; a tag's key t lacks is no difference to PHPStan. A class may
+// hold a class it is, extends or implements, or that extends or
+// implements it, and an interface the other, not final, may come to
+// implement; two classes neither of which extends the other share no
+// object.
+func (x *fnCtx) mayHold(t, tag types.Type) bool {
+	h := x.p()
+	switch g := tag.(type) {
+	case types.Union:
+		return slices.ContainsFunc(g.Types, func(m types.Type) bool { return x.mayHold(t, m) })
+	case types.Intersection:
+		return slices.ContainsFunc(g.Types, func(m types.Type) bool { return x.mayHold(t, m) })
+	}
+	switch v := t.(type) {
+	case types.Union:
+		return slices.ContainsFunc(v.Types, func(m types.Type) bool { return x.mayHold(m, tag) })
+	case types.Shape:
+		if len(v.Entries) == 0 {
+			return types.Overlaps(types.TArray, tag, h)
+		}
+		switch g := tag.(type) {
+		case types.Shape:
+			for _, e := range v.Entries {
+				ge, found := shapeEntryAt(g, e)
+				if !found {
+					if g.Unsealed {
+						continue
+					}
+					return false
+				}
+				if !x.mayHold(e.Type, ge.Type) {
+					return false
+				}
+			}
+			return true
+		case types.Array:
+			k, val, ok := types.IterableKV(v, h)
+			if !ok {
+				break
+			}
+			key, value := g.Key, g.Value
+			if key == nil {
+				key = types.TArrayKey
+			}
+			if g.List {
+				key = types.TInt
+			}
+			return types.Overlaps(k, key, h) && (value == nil || x.mayHold(val, value))
+		}
+	}
+	if a, ok := className(t); ok {
+		if b, ok := className(tag); ok && x.p().Class(a) != nil && x.p().Class(b) != nil {
+			return x.p().IsSubclassOf(a, b) || x.p().IsSubclassOf(b, a) ||
+				x.p().IsInterface(a) && !x.p().IsFinal(b) || x.p().IsInterface(b) && !x.p().IsFinal(a)
+		}
+	}
+	return types.Overlaps(t, tag, h)
+}
+
+// shapeEntryAt is the entry of s at e's key.
+func shapeEntryAt(s types.Shape, e types.ShapeEntry) (types.ShapeEntry, bool) {
+	for _, o := range s.Entries {
+		if o.IsInt == e.IsInt && (e.IsInt && o.IntKey == e.IntKey || !e.IsInt && o.Key == e.Key) {
+			return o, true
+		}
+	}
+	return types.ShapeEntry{}, false
+}
+
+// className is the name of a class type, as a value or a pointer.
+func className(t types.Type) (string, bool) {
+	switch c := t.(type) {
+	case types.Class:
+		return c.Name, true
+	case *types.Class:
+		return c.Name, true
+	}
+	return "", false
+}
+
 // isLiteralExpr reports whether e is written out in full — a literal, a
-// constant, a `new` — so that a `@var` above it is checked for acceptance
-// rather than narrowing.
+// constant, a `new` — so that a parameter's default a call leaves out is
+// priced where the parameter is declared.
 func isLiteralExpr(e ast.Expr) bool {
 	switch e := e.(type) {
 	case *ast.Paren:
@@ -856,7 +1063,7 @@ func (x *fnCtx) fixpoint(entry *state, body func(head *state) (end, exit *state)
 	x.loopDepth++
 	defer func() { x.loopDepth-- }()
 	head := entry.clone()
-	var exit, back *state
+	var exit, back, prevBack *state
 	var breaks []*state
 	savedDiags := x.c.mark()
 	for i := 0; i < 5; i++ {
@@ -870,12 +1077,26 @@ func (x *fnCtx) fixpoint(entry *state, body func(head *state) (end, exit *state)
 		exit = ex
 		breaks = x.breakEnvs
 		back = joinAll(append([]*state{end}, x.continueEnvs...)...)
-		next := join(entry, back)
+		// The integers of the back edge are generalised against the
+		// previous pass's, as PHPStan generalises them; the head that
+		// follows is generalised against the head before (widen).
+		generalized := back
+		if i >= 1 && prevBack != nil {
+			generalized = back.clone()
+			generalized.generalizeBack(prevBack)
+		}
+		prevBack = generalized
+		next := join(entry, generalized)
 		if next.equal(head) {
 			break
 		}
 		if i >= 1 {
-			next.widen(head)
+			// Widened, the head may be the one this pass started from: a
+			// counter's `0|int<2, max>` is the int<0, max> it was widened
+			// to before, and another pass would compute the same.
+			if next.widen(head); next.equal(head) {
+				break
+			}
 		}
 		head = next
 		if i == 4 {
@@ -1073,12 +1294,21 @@ func fixedClassConst(e *ast.ClassConstFetch) bool {
 
 // leftAfterOnce is the state after a loop entersOnce found the body of:
 // the condition failing after an iteration, or a break, and never on the
-// way in (fixpoint's back edge and breaks).
-func (x *fnCtx) leftAfterOnce(test func(*state) (t, f *state)) *state {
+// way in (fixpoint's back edge and breaks). Where the condition holds of
+// every value the back edge leaves while the head's do not all hold it
+// (`$j < 3` of the int<1, 2> a body returning at 2 leaves), the loop is
+// left as the head leaves it, exit: PHPStan leaves the code after a loop
+// reachable unless its condition is always true or its body always ends
+// the function, and keeps what the back edge holds of the other
+// variables.
+func (x *fnCtx) leftAfterOnce(test func(*state) (t, f *state), exit *state) *state {
 	back, breaks := x.loopBack, x.loopBreaks
 	saved := x.c.mark()
 	_, f := test(back.clone())
 	x.c.rollback(saved)
+	if f.dead && !back.dead {
+		return exit
+	}
 	return joinAll(append([]*state{f}, breaks...)...)
 }
 
@@ -1098,7 +1328,7 @@ func (x *fnCtx) whileStmt(s *ast.While, env *state) {
 		return t, f
 	})
 	if once {
-		after = x.leftAfterOnce(test)
+		after = x.leftAfterOnce(test, after)
 	}
 	*env = *after
 }
@@ -1135,9 +1365,13 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 		return x.cond(s.Cond[len(s.Cond)-1], head)
 	}
 	once := x.entersOnce(env, s.Cond)
+	init := env.clone()
+	var beforeStep *state
 	after := x.fixpoint(env, func(head *state) (*state, *state) {
 		t, f := test(head)
+		x.countedLoopOffset(s, t)
 		x.stmt(s.Body, t)
+		beforeStep = joinAll(append([]*state{t}, x.continueEnvs...)...)
 		// `continue` runs the step too: `for ($i = 1; ; ++$i) { … continue; }`
 		// does not loop on $i = 1.
 		for _, c := range append([]*state{t}, x.continueEnvs...) {
@@ -1148,9 +1382,102 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 		return t, f
 	})
 	if once {
-		after = x.leftAfterOnce(test)
+		after = x.leftAfterOnce(test, after)
 	}
-	*env = *after
+	*env = *x.forExit(after, beforeStep, test, once, init)
+}
+
+// forExit is the state after a for loop, after, joined with what PHPStan
+// has there: the state at the end of the body generalised with the one
+// after the step (generalizeBack) and the condition failing on it, and,
+// for the integers, where the loop may not run, the state its
+// initialisation left as it is. So `for ($j = 0; $j < 10; $j++)` leaves $j
+// an int<10, max>, not the 10 the last pass computes, `for ($y = $n - 1;
+// $y >= 0; $y--)` an int, and a loop whose body returns where `$j === 2`
+// is left by its condition too. PHPStan joins the initialisation's state
+// of every variable there, `for ($x = $n; $x !== null; …)` leaving a
+// ?Node; the checker keeps the null of the others.
+func (x *fnCtx) forExit(after, beforeStep *state, test func(*state) (t, f *state), once bool, init *state) *state {
+	back := x.loopBack
+	if back == nil || back.dead || beforeStep == nil || beforeStep.dead {
+		return after
+	}
+	gen := back.clone()
+	gen.generalizeBack(beforeStep)
+	saved := x.c.mark()
+	_, f := test(gen)
+	x.c.rollback(saved)
+	out := join(after, f)
+	if once || out.dead {
+		return out
+	}
+	for k, v := range out.vars {
+		w, ok := init.vars[k]
+		if !ok || !intOnly(v.t) || !intOnly(w.t) {
+			continue
+		}
+		j := join(&state{vars: map[string]varInfo{k: v}}, &state{vars: map[string]varInfo{k: w}})
+		out.vars[k] = j.vars[k]
+	}
+	return out
+}
+
+// countedLoopOffset records, as the body of `for ($i = 0; $i < count($a);
+// $i++)` starts, that `$a[$i]` is there where $a is a list, as PHPStan
+// infers it from the loop's own syntax (ForHandler::inferForLoopExpressions):
+// one variable set to 0, the same one stepped up by one, and compared
+// below the count of a variable, `count($a) > $i` alike. The counter's
+// range is not asked: the syntax proves it is not negative. The offset is
+// a path, which a write of $a or $i in the body forgets.
+func (x *fnCtx) countedLoopOffset(s *ast.For, body *state) {
+	if body.dead || len(s.Init) != 1 || len(s.Step) != 1 || len(s.Cond) == 0 {
+		return
+	}
+	init, ok := s.Init[0].(*ast.Assign)
+	if !ok || init.Op != token.Kind('=') || init.ByRef {
+		return
+	}
+	counter, ok := init.Target.(*ast.Variable)
+	if !ok {
+		return
+	}
+	zero, ok := init.Value.(*ast.IntLit)
+	if !ok {
+		return
+	}
+	if v, isLit := types.IsIntLit(intLitType(zero.Raw)); !isLit || v != 0 {
+		return
+	}
+	if step, ok := s.Step[0].(*ast.IncDec); !ok || !step.Inc {
+		return
+	} else if v, ok := step.Expr.(*ast.Variable); !ok || v.Name != counter.Name {
+		return
+	}
+	cond, ok := s.Cond[len(s.Cond)-1].(*ast.Binary)
+	if !ok {
+		return
+	}
+	idx, counted := cond.Left, cond.Right
+	switch cond.Op {
+	case token.Kind('<'):
+	case token.Kind('>'):
+		idx, counted = cond.Right, cond.Left
+	default:
+		return
+	}
+	if v, ok := idx.(*ast.Variable); !ok || v.Name != counter.Name {
+		return
+	}
+	arr, ok := x.countedArg(counted)
+	if !ok {
+		return
+	}
+	if _, ok := arr.(*ast.Variable); !ok || !allLists(x.pathType(arr, body)) {
+		return
+	}
+	if key, ok := x.pathKey(&ast.Index{S: cond.S, Array: arr, Index: idx}); ok {
+		body.setProvedPath(key, x.valuesOf(arr, body))
+	}
 }
 
 // mayNotIterate reports whether t has a member that foreach may refuse or
@@ -1261,10 +1588,22 @@ func (x *fnCtx) foreach(s *ast.Foreach, env *state) {
 	}
 	after := x.fixpoint(env, func(head *state) (*state, *state) {
 		exit := head.clone()
+		// What PHP's view of the iterable yields, nil where it is the
+		// checker's.
+		var nk, nv types.Type
+		if nit := x.guaranteedOf(s.Expr, head); nit != nil {
+			if ik, iv, ok := types.IterableKV(nit, x.p()); ok {
+				nk, nv = ik, iv
+			}
+		}
 		if s.Key != nil {
 			x.bind(nil, s.Key, k, head, s.Key.Span())
 		}
-		x.bind(nil, s.Value, v, head, s.Value.Span())
+		if lit, isPattern := s.Value.(*ast.ArrayLit); isPattern {
+			x.destructure(lit, v, head, s.Value.Span(), nil, nv)
+		} else {
+			x.bind(nil, s.Value, v, head, s.Value.Span())
+		}
 		if s.Key != nil {
 			// `$xs[$k]` is an offset the iteration found: a write to it
 			// replaces a value, so a list stays a list (PHPStan's
@@ -1273,16 +1612,12 @@ func (x *fnCtx) foreach(s *ast.Foreach, env *state) {
 				head.setPath(key, v)
 			}
 		}
-		if nit := x.guaranteedOf(s.Expr, head); nit != nil {
-			// The loop variables hold what PHP's view of the iterable yields.
-			if nk, nv, ok := types.IterableKV(nit, x.p()); ok {
-				if kv, isVar := s.Key.(*ast.Variable); isVar {
-					head.setNative(kv.Name, nk)
-				}
-				if vv, isVar := s.Value.(*ast.Variable); isVar {
-					head.setNative(vv.Name, nv)
-				}
-			}
+		// The loop variables hold what PHP's view of the iterable yields.
+		if kv, isVar := s.Key.(*ast.Variable); isVar && nk != nil {
+			head.setNative(kv.Name, nk)
+		}
+		if vv, isVar := s.Value.(*ast.Variable); isVar && nv != nil {
+			head.setNative(vv.Name, nv)
 		}
 		// `foreach (array_keys($r) as $k)`: `$r[$k]` is there, as PHPStan
 		// has it.
@@ -2015,6 +2350,7 @@ func (x *fnCtx) returnStmt(s *ast.Return, env *state) {
 		expected = x.generatorReturn()
 	}
 	t := x.expr(s.Expr, env, expected)
+	x.returnNatives = append(x.returnNatives, x.guaranteedOr(s.Expr, t, env))
 	if declared != nil && s.Expr != nil {
 		native := x.nativeOf(s.Expr, env)
 		guaranteed := native != nil
@@ -2022,9 +2358,17 @@ func (x *fnCtx) returnStmt(s *ast.Return, env *state) {
 			native = t
 		}
 		switch {
-		case isLiteralExpr(s.Expr):
-			if !types.IsAcceptable(t, declared, x.p()) {
-				x.report(s.S, P2212, "@var %s does not accept the returned %s", x.typeName(declared), x.typeName(t))
+		case isNewExpr(s.Expr) || isClassConstExpr(s.Expr):
+			held := t
+			if isNewExpr(s.Expr) {
+				held = withoutTypeArgs(t, true) // the class of a `new`, which PHP guarantees
+			}
+			if !x.varTagHolds(held, declared, 0) {
+				x.report(s.S, P2212, "@var %s is not a subtype of the returned %s", x.typeName(declared), x.typeName(t))
+			}
+		case varTagLiteral(s.Expr):
+			if !x.varTagMeets(s.Expr, native, declared) {
+				x.report(s.S, P2212, "@var %s does not accept the returned %s", x.typeName(declared), x.typeName(native))
 			}
 		case !types.IsMixed(native) && !types.IsSubtype(declared, withoutTypeArgs(native, guaranteed), x.p()) && !refinesOutside(declared, t, native, guaranteed, x.p()):
 			x.report(s.S, P2212, "@var %s is not a subtype of the returned %s", x.typeName(declared), x.typeName(native))
@@ -2590,11 +2934,15 @@ func callEntry(entry, head *state, uses []*ast.ClosureUse) *state {
 		for k := range call.paths {
 			if pathOf(k, name) {
 				delete(call.paths, k)
+				delete(call.proved, k)
 			}
 		}
 		for k, t := range head.paths {
 			if pathOf(k, name) {
 				call.paths[k] = t
+				if head.proved[k] {
+					call.markProved(k)
+				}
 			}
 		}
 	}
@@ -2677,11 +3025,21 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 			continue
 		}
 		cenv.set(u.Var.Name, info.t)
+		// What PHP guarantees of the value, and what a test found of it, go
+		// with it (flow.go): the closure holds the value captured, as
+		// PHPStan's native type of it inside is the one narrowed outside.
+		v := cenv.vars[u.Var.Name]
+		v.found, v.foundTruth, v.held, v.callNative = info.found, info.foundTruth, info.held, info.callNative
+		cenv.vars[u.Var.Name] = v
+		cenv.setNative(u.Var.Name, info.native)
 		capturePaths(u.Var.Name)
 	}
 	for k, t := range env.paths {
 		if capturedOffset(k, captured) {
 			cenv.setPath(k, t)
+			if env.proved[k] {
+				cenv.markProved(k) // the copy is the offset a test proved
+			}
 		}
 	}
 	c.generator = bodyHasYield(e.Body)
@@ -2700,7 +3058,7 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 		c.trackNever = refFirst(e)
 		var end *state
 		exits = c.fixpoint(cenv, func(head *state) (*state, *state) {
-			c.returnTypes = nil
+			c.returnTypes, c.returnNatives = nil, nil
 			c.returnEnvs = nil
 			c.neverEnvs = nil
 			c.yieldKeys, c.yieldValues = nil, nil
@@ -2764,6 +3122,20 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 	} else {
 		ret = refinedReturn(ret, c.returnTypes, c.generator, cenv.dead, x.p())
 	}
+	// What PHP guarantees a call returns: what it guarantees of the values
+	// returned, within the declared type (flow.go).
+	var native types.Type
+	switch {
+	case c.generator || len(c.returnNatives) == 0:
+	case c.returnType != nil:
+		native = refinedReturn(c.returnType, c.returnNatives, false, cenv.dead, x.p())
+	default:
+		native = types.MakeUnion(c.returnNatives...)
+		if !cenv.dead {
+			native = types.Nullable(native)
+		}
+	}
+	x.noteCallNative(e, native, ret)
 	return types.Callable{Closure: true, HasSig: true, Params: cps, Return: ret}
 }
 
@@ -2861,6 +3233,11 @@ func (x *fnCtx) arrowFunc(e *ast.ArrowFunc, env *state, expected types.Type) typ
 	} else {
 		ret = bt
 	}
+	native := c.guaranteedOr(e.Body, bt, cenv)
+	if c.returnType != nil {
+		native = refinedReturn(c.returnType, []types.Type{native}, false, false, x.p())
+	}
+	x.noteCallNative(e, native, ret)
 	return types.Callable{Closure: true, HasSig: true, Params: cps, Return: ret}
 }
 
@@ -3145,17 +3522,22 @@ func (x *fnCtx) match(e *ast.Match, env *state, expected types.Type) types.Type 
 			}
 			armEnv = joinAll(thens...)
 		} else {
-			var ts []types.Type
+			var ts, pts []types.Type
 			impossible := false
 			for _, cond := range arm.Conds {
 				ct := x.expr(cond, armEnv, nil)
-				if !types.IsMixed(subject) && !types.IsMixed(ct) && !types.Overlaps(subject, ct, x.p()) {
-					if bytesAgainstText(subject, ct) {
+				pts = append(pts, x.guaranteedOr(cond, ct, armEnv))
+				if !types.IsMixed(subject) && !types.IsMixed(ct) && !types.Overlaps(subject, ct, x.p()) && !x.traitTyped(subject) && !x.traitTyped(ct) {
+					switch {
+					case bytesAgainstText(subject, ct):
 						// Both are PHP strings, which may hold the same
 						// bytes: the arm can match, and the finding is
 						// that binary data meets text (strings.md §2).
 						x.report(cond.Span(), P2305, "match arm %s on %s compares binary data with text, which may still hold the same bytes: %s", x.typeName(ct), x.typeName(subject), convertBytesHint(e.Subject, subject, cond))
-					} else {
+					case !x.nativeOverlap(e.Subject, subject, cond, ct, armEnv):
+						// Decided by what PHP guarantees of both, as PHPStan
+						// decides it (match.alwaysFalse) by the native types;
+						// a docblock alone rules the arm out for the flow.
 						x.report(cond.Span(), P2305, "match arm %s can never match %s", x.typeName(ct), x.typeName(subject))
 					}
 					impossible = true
@@ -3165,7 +3547,16 @@ func (x *fnCtx) match(e *ast.Match, env *state, expected types.Type) types.Type 
 			ct := types.MakeUnion(ts...)
 			// An arm that cannot match is reported, not narrowed to never.
 			if !impossible {
-				x.narrowPath(armEnv, e.Subject, types.Intersect(remaining, ct, x.p()), false)
+				// PHP's type of the subject is narrowed by what PHP
+				// guarantees of the arm's values, as PHPStan narrows the
+				// native type: after a match with no default arm the
+				// subject is one of them, and an arm PHP knows as any int,
+				// a docblock's positive-int, narrows nothing.
+				var nt types.Type
+				if native := x.nativeVar(e.Subject, armEnv); native != nil {
+					nt = types.Intersect(native, types.MakeUnion(pts...), x.p())
+				}
+				x.narrowPathNative(armEnv, e.Subject, types.Intersect(remaining, ct, x.p()), nt, false)
 				var thens []*state
 				for _, cond := range arm.Conds {
 					if t := x.testedArm(armEnv, e.Subject, cond); t != nil {
