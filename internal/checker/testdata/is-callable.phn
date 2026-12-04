@@ -508,7 +508,7 @@ function magic(Magic $m): int
 function mapped(array $xs, string $f): array
 {
     $upper = array_map('strtoupper', $xs);
-    takesList(array_map($f, $xs)); // want P2103 "expects list<string>, list given", P2103 "expects callable(string): mixed, string given"
+    takesList(array_map($f, $xs)); // want P2103 "expects list<string>, list given", P2103 "expects (callable(string): mixed)|null, string given"
     if (is_callable($f)) {
         takesList(array_map($f, $xs)); // want P2103 "expects list<string>, list given"
     }
@@ -595,7 +595,7 @@ function upper(array $xs): array
 function lengths(): array
 {
     $f = 'strlen';
-    return array_map($f(...), [1, 2]); // want P2103 "expects callable(int<1, 2>): int<0, max>, Closure(string|bytes $string): int<0, max> given"
+    return array_map($f(...), [1, 2]); // want P2103 "expects (callable(int<1, 2>): int<0, max>)|null, Closure(string|bytes $string): int<0, max> given"
 }
 
 // A callable-string a docblock declares proves nothing to a comparison,
