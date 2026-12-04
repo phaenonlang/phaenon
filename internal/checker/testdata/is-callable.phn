@@ -490,12 +490,12 @@ function writtenMissing(Row $r): int
     return 0;
 }
 
-// PHP calls __call() for a method the class lacks; PHPStan does not count
-// it, and has the test always false.
+// PHP calls __call() for a method the class lacks, whatever its name: the
+// test is always true. PHPStan does not count it, and has it always false.
 function magic(Magic $m): int
 {
     $c = [$m, 'anything'];
-    if (is_callable($c)) {
+    if (is_callable($c)) { // want P2402 "is always true"
         return 1;
     }
     return 0;
@@ -907,7 +907,7 @@ final class NamedMagic
     public function fromInstance(): int
     {
         $c = [self::class, 'anything'];
-        if (is_callable($c)) {
+        if (is_callable($c)) { // want P2402 "is always true"
             return 1;
         }
         return 0;
@@ -926,7 +926,7 @@ final class NamedMagic
 function staticMagic(): int
 {
     $c = [StaticMagic::class, 'anything'];
-    if (is_callable($c)) {
+    if (is_callable($c)) { // want P2402 "is always true"
         return 1;
     }
     return 0;

@@ -432,12 +432,14 @@ type callableTarget struct {
 //     body without $this, one by the name of the body's class or of a
 //     class it extends, and uncertain by a class-string that may name a
 //     subclass or where the scope is not known.
-//   - One the class lacks leaves it uncertain where a subclass may have it,
-//     the class not being final, and where __callStatic() may answer it
-//     for a name, or __call() for an object or for a name where the body
-//     may have $this: PHPStan does not count either, though PHP calls
-//     them. It is none otherwise, a class final by its docblock included,
-//     as PHPStan's ObjectType::hasMethod() reads @final.
+//   - One the class lacks is a callable where PHP calls a magic method
+//     for it: __call() for an object, and for a name where the body has
+//     $this and runs in the class named or a subclass of it; __callStatic()
+//     for a name. PHPStan counts neither and has the test always false. It
+//     is uncertain where the body may have $this and that is not known,
+//     and where a subclass may have the method, the class not being final.
+//     It is none otherwise, a class final by its docblock included, as
+//     PHPStan's ObjectType::hasMethod() reads @final.
 //
 // In a trait's body it is what the classes that use the trait answer
 // (CalledFromTrait, byUsers). By a class-string it is never none, only
@@ -513,13 +515,26 @@ func (t callableTarget) found(name string, h Hierarchy, scope callingScope, know
 			return certainly
 		}
 		return perhaps
-	case !h.IsFinal(t.class):
-		return perhaps
 	}
-	if answers, _, _ := h.HasMethod(t.class, "__call"); answers && (!t.byName || mayHaveThis) {
-		return perhaps
+	// A method the class lacks. __call() answers any name on an object,
+	// and by the class's name where the body has $this and runs in the
+	// class named or in a subclass of it; __callStatic() answers any name
+	// by the class's name. A subclass inherits both, so the answer holds
+	// of a class that is not final too.
+	if answers, _, _ := h.HasMethod(t.class, "__call"); answers {
+		switch {
+		case !t.byName:
+			return certainly
+		case known && scope.hasThis && scope.class != "" && h.IsSubclassOf(scope.class, t.class):
+			return certainly
+		case mayHaveThis:
+			return perhaps
+		}
 	}
 	if answers, _, _ := h.HasMethod(t.class, "__callStatic"); answers && t.byName {
+		return certainly
+	}
+	if !h.IsFinal(t.class) {
 		return perhaps
 	}
 	return certainlyNot

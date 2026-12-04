@@ -157,13 +157,8 @@ func TestPHPStanParity(t *testing.T) {
 		// holding that one reading to a user's tag reports code PHPStan
 		// passes (paramout.go).
 		"param-out-inherited.phn": {"paramOut.type": {356}},
-		// is_callable() of [$object, 'name'] where the final class lacks the
-		// method and has __call() (498), and of [Class::class, 'name'] where
-		// it has __callStatic() (929), or __call() in a body with $this
-		// (910): PHP calls them for the name, and the test is true, where
-		// PHPStan, which does not count them, has it always false. Of
-		// [static::class, 'inst'], a method that is not static, in a body
-		// with $this (808): PHP binds it $this where static is the body's
+		// is_callable() of [static::class, 'inst'], a method that is not
+		// static, in a body with $this (808): PHP binds it $this where static is the body's
 		// class and not a subclass, where PHPStan has it always false. Of a
 		// static method by static::class that is abstract on the class, in
 		// a static body (883), which PHP cannot call where static is that
@@ -181,7 +176,7 @@ func TestPHPStanParity(t *testing.T) {
 		// given for a non-falsy-string, which the checker reads as a
 		// non-empty-string, where PHPStan refuses it: '0' names no
 		// function.
-		"is-callable.phn": {"function.impossibleType": {498, 808, 847, 910, 929, 992}, "function.alreadyNarrowedType": {850, 883},
+		"is-callable.phn": {"function.impossibleType": {808, 847, 992}, "function.alreadyNarrowedType": {850, 883},
 			"argument.type": {635}, "trait.unused": {1061}},
 		// settype($zs, 'array') of what json_decode() gave, found truthy:
 		// PHPStan's settype() extension types the value by the @var tag,
