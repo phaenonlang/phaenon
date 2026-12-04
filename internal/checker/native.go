@@ -105,7 +105,7 @@ func (x *fnCtx) phpType(e ast.Expr, env *state, guaranteed bool) types.Type {
 		// returns a list<V> to the checker and an array to PHP.
 		n, ok := e.Callee.(*ast.Name)
 		if !ok {
-			return nil
+			return x.flowOf(e) // a closure's call (flow.go)
 		}
 		if e.Args != nil && (e.Args.FirstClassCallable || e.Args.Partial()) {
 			return nil // `strtolower(...)`, `str_repeat(?, 2)`: a Closure, as typed
@@ -200,14 +200,30 @@ func (x *fnCtx) phpType(e ast.Expr, env *state, guaranteed bool) types.Type {
 		if uncertain {
 			return types.Array{Key: types.TArrayKey, Value: types.TMixed, NonEmpty: filled}
 		}
-	case *ast.Binary:
-		if e.Op == token.T_COALESCE {
-			// Either side refined makes the result uncertain. The sides are
-			// not typed again here: typing has effects (a `?? throw` ends
-			// the flow), and PHP's own type of the result is not needed.
-			if x.phpType(e.Left, env, guaranteed) != nil || x.phpType(e.Right, env, guaranteed) != nil {
-				return types.TMixed
+		// Of a literal's elements, the shape of what PHP guarantees of
+		// each (flow.go).
+		return x.flowOf(e)
+	case *ast.Unary, *ast.IncDec:
+		return x.arithNativeOf(e, guaranteed)
+	case *ast.Assign:
+		// An assignment used as a value is the value assigned; a compound
+		// one is arithmetic (intrange.go).
+		if e.Op != token.Kind('=') && !e.ByRef {
+			return x.arithNativeOf(e, guaranteed)
+		}
+		if e.Op == token.Kind('=') && !e.ByRef {
+			if _, isPattern := e.Target.(*ast.ArrayLit); !isPattern {
+				return x.phpType(e.Value, env, guaranteed)
 			}
+		}
+	case *ast.Binary:
+		if n := x.arithNativeOf(e, guaranteed); n != nil {
+			return n
+		}
+		if e.Op == token.T_COALESCE {
+			// What PHP guarantees of the left side without null, or of the
+			// right, recorded where the sides were typed (flow.go).
+			return x.flowOf(e)
 		}
 	}
 	return nil
@@ -317,6 +333,16 @@ func (x *fnCtx) namedClass(e ast.Expr) *program.Class {
 	case "self", "static":
 		return x.class
 	case "parent":
+		if x.inTraitBody() {
+			// The parent of the class that runs the body, the first one's
+			// as the first user's method decides (traitRunners).
+			for _, u := range x.traitRunners(x.class) {
+				if pc := u.ParentClass(); pc != nil {
+					return pc
+				}
+			}
+			return nil
+		}
 		if x.class != nil {
 			return x.class.ParentClass()
 		}
@@ -325,9 +351,12 @@ func (x *fnCtx) namedClass(e ast.Expr) *program.Class {
 	return x.p().Class(x.res.ClassName(n))
 }
 
-// nativeOr is nativeOf with the inferred type as the fallback.
+// nativeOr is what PHP guarantees of e (guaranteedOf) with the inferred
+// type as the fallback: what decides a comparison or a test, as PHPStan
+// decides them by the native type, a function's docblock without a PHP
+// return type guaranteeing nothing.
 func (x *fnCtx) nativeOr(e ast.Expr, t types.Type, env *state) types.Type {
-	if n := x.nativeOf(e, env); n != nil {
+	if n := x.guaranteedOf(e, env); n != nil {
 		return n
 	}
 	return t
@@ -337,7 +366,7 @@ func (x *fnCtx) nativeOr(e ast.Expr, t types.Type, env *state) types.Type {
 // their docblock refinements are set aside; false when neither operand is
 // refined, so the inferred types alone decide.
 func (x *fnCtx) nativeOverlap(l ast.Expr, lt types.Type, r ast.Expr, rt types.Type, env *state) bool {
-	ln, rn := x.nativeOf(l, env), x.nativeOf(r, env)
+	ln, rn := x.guaranteedOf(l, env), x.guaranteedOf(r, env)
 	if ln == nil && rn == nil {
 		return false
 	}
