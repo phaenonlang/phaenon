@@ -1063,7 +1063,7 @@ func (x *fnCtx) fixpoint(entry *state, body func(head *state) (end, exit *state)
 	x.loopDepth++
 	defer func() { x.loopDepth-- }()
 	head := entry.clone()
-	var exit, back *state
+	var exit, back, prevBack *state
 	var breaks []*state
 	savedDiags := x.c.mark()
 	for i := 0; i < 5; i++ {
@@ -1077,12 +1077,26 @@ func (x *fnCtx) fixpoint(entry *state, body func(head *state) (end, exit *state)
 		exit = ex
 		breaks = x.breakEnvs
 		back = joinAll(append([]*state{end}, x.continueEnvs...)...)
-		next := join(entry, back)
+		// The integers of the back edge are generalised against the
+		// previous pass's, as PHPStan generalises them; the head that
+		// follows is generalised against the head before (widen).
+		generalized := back
+		if i >= 1 && prevBack != nil {
+			generalized = back.clone()
+			generalized.generalizeBack(prevBack)
+		}
+		prevBack = generalized
+		next := join(entry, generalized)
 		if next.equal(head) {
 			break
 		}
 		if i >= 1 {
-			next.widen(head)
+			// Widened, the head may be the one this pass started from: a
+			// counter's `0|int<2, max>` is the int<0, max> it was widened
+			// to before, and another pass would compute the same.
+			if next.widen(head); next.equal(head) {
+				break
+			}
 		}
 		head = next
 		if i == 4 {
@@ -1280,12 +1294,21 @@ func fixedClassConst(e *ast.ClassConstFetch) bool {
 
 // leftAfterOnce is the state after a loop entersOnce found the body of:
 // the condition failing after an iteration, or a break, and never on the
-// way in (fixpoint's back edge and breaks).
-func (x *fnCtx) leftAfterOnce(test func(*state) (t, f *state)) *state {
+// way in (fixpoint's back edge and breaks). Where the condition holds of
+// every value the back edge leaves while the head's do not all hold it
+// (`$j < 3` of the int<1, 2> a body returning at 2 leaves), the loop is
+// left as the head leaves it, exit: PHPStan leaves the code after a loop
+// reachable unless its condition is always true or its body always ends
+// the function, and keeps what the back edge holds of the other
+// variables.
+func (x *fnCtx) leftAfterOnce(test func(*state) (t, f *state), exit *state) *state {
 	back, breaks := x.loopBack, x.loopBreaks
 	saved := x.c.mark()
 	_, f := test(back.clone())
 	x.c.rollback(saved)
+	if f.dead && !back.dead {
+		return exit
+	}
 	return joinAll(append([]*state{f}, breaks...)...)
 }
 
@@ -1305,7 +1328,7 @@ func (x *fnCtx) whileStmt(s *ast.While, env *state) {
 		return t, f
 	})
 	if once {
-		after = x.leftAfterOnce(test)
+		after = x.leftAfterOnce(test, after)
 	}
 	*env = *after
 }
@@ -1342,9 +1365,12 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 		return x.cond(s.Cond[len(s.Cond)-1], head)
 	}
 	once := x.entersOnce(env, s.Cond)
+	init := env.clone()
+	var beforeStep *state
 	after := x.fixpoint(env, func(head *state) (*state, *state) {
 		t, f := test(head)
 		x.stmt(s.Body, t)
+		beforeStep = joinAll(append([]*state{t}, x.continueEnvs...)...)
 		// `continue` runs the step too: `for ($i = 1; ; ++$i) { … continue; }`
 		// does not loop on $i = 1.
 		for _, c := range append([]*state{t}, x.continueEnvs...) {
@@ -1355,9 +1381,44 @@ func (x *fnCtx) forStmt(s *ast.For, env *state) {
 		return t, f
 	})
 	if once {
-		after = x.leftAfterOnce(test)
+		after = x.leftAfterOnce(test, after)
 	}
-	*env = *after
+	*env = *x.forExit(after, beforeStep, test, once, init)
+}
+
+// forExit is the state after a for loop, after, joined with what PHPStan
+// has there: the state at the end of the body generalised with the one
+// after the step (generalizeBack) and the condition failing on it, and,
+// for the integers, where the loop may not run, the state its
+// initialisation left as it is. So `for ($j = 0; $j < 10; $j++)` leaves $j
+// an int<10, max>, not the 10 the last pass computes, `for ($y = $n - 1;
+// $y >= 0; $y--)` an int, and a loop whose body returns where `$j === 2`
+// is left by its condition too. PHPStan joins the initialisation's state
+// of every variable there, `for ($x = $n; $x !== null; …)` leaving a
+// ?Node; the checker keeps the null of the others.
+func (x *fnCtx) forExit(after, beforeStep *state, test func(*state) (t, f *state), once bool, init *state) *state {
+	back := x.loopBack
+	if back == nil || back.dead || beforeStep == nil || beforeStep.dead {
+		return after
+	}
+	gen := back.clone()
+	gen.generalizeBack(beforeStep)
+	saved := x.c.mark()
+	_, f := test(gen)
+	x.c.rollback(saved)
+	out := join(after, f)
+	if once || out.dead {
+		return out
+	}
+	for k, v := range out.vars {
+		w, ok := init.vars[k]
+		if !ok || !intOnly(v.t) || !intOnly(w.t) {
+			continue
+		}
+		j := join(&state{vars: map[string]varInfo{k: v}}, &state{vars: map[string]varInfo{k: w}})
+		out.vars[k] = j.vars[k]
+	}
+	return out
 }
 
 // mayNotIterate reports whether t has a member that foreach may refuse or
@@ -1468,10 +1529,22 @@ func (x *fnCtx) foreach(s *ast.Foreach, env *state) {
 	}
 	after := x.fixpoint(env, func(head *state) (*state, *state) {
 		exit := head.clone()
+		// What PHP's view of the iterable yields, nil where it is the
+		// checker's.
+		var nk, nv types.Type
+		if nit := x.guaranteedOf(s.Expr, head); nit != nil {
+			if ik, iv, ok := types.IterableKV(nit, x.p()); ok {
+				nk, nv = ik, iv
+			}
+		}
 		if s.Key != nil {
 			x.bind(nil, s.Key, k, head, s.Key.Span())
 		}
-		x.bind(nil, s.Value, v, head, s.Value.Span())
+		if lit, isPattern := s.Value.(*ast.ArrayLit); isPattern {
+			x.destructure(lit, v, head, s.Value.Span(), nil, nv)
+		} else {
+			x.bind(nil, s.Value, v, head, s.Value.Span())
+		}
 		if s.Key != nil {
 			// `$xs[$k]` is an offset the iteration found: a write to it
 			// replaces a value, so a list stays a list (PHPStan's
@@ -1480,16 +1553,12 @@ func (x *fnCtx) foreach(s *ast.Foreach, env *state) {
 				head.setPath(key, v)
 			}
 		}
-		if nit := x.guaranteedOf(s.Expr, head); nit != nil {
-			// The loop variables hold what PHP's view of the iterable yields.
-			if nk, nv, ok := types.IterableKV(nit, x.p()); ok {
-				if kv, isVar := s.Key.(*ast.Variable); isVar {
-					head.setNative(kv.Name, nk)
-				}
-				if vv, isVar := s.Value.(*ast.Variable); isVar {
-					head.setNative(vv.Name, nv)
-				}
-			}
+		// The loop variables hold what PHP's view of the iterable yields.
+		if kv, isVar := s.Key.(*ast.Variable); isVar && nk != nil {
+			head.setNative(kv.Name, nk)
+		}
+		if vv, isVar := s.Value.(*ast.Variable); isVar && nv != nil {
+			head.setNative(vv.Name, nv)
 		}
 		// `foreach (array_keys($r) as $k)`: `$r[$k]` is there, as PHPStan
 		// has it.
@@ -2222,6 +2291,7 @@ func (x *fnCtx) returnStmt(s *ast.Return, env *state) {
 		expected = x.generatorReturn()
 	}
 	t := x.expr(s.Expr, env, expected)
+	x.returnNatives = append(x.returnNatives, x.guaranteedOr(s.Expr, t, env))
 	if declared != nil && s.Expr != nil {
 		native := x.nativeOf(s.Expr, env)
 		guaranteed := native != nil
@@ -2892,6 +2962,13 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 			continue
 		}
 		cenv.set(u.Var.Name, info.t)
+		// What PHP guarantees of the value, and what a test found of it, go
+		// with it (flow.go): the closure holds the value captured, as
+		// PHPStan's native type of it inside is the one narrowed outside.
+		v := cenv.vars[u.Var.Name]
+		v.found, v.foundTruth, v.held, v.callNative = info.found, info.foundTruth, info.held, info.callNative
+		cenv.vars[u.Var.Name] = v
+		cenv.setNative(u.Var.Name, info.native)
 		capturePaths(u.Var.Name)
 	}
 	for k, t := range env.paths {
@@ -2915,7 +2992,7 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 		c.trackNever = refFirst(e)
 		var end *state
 		exits = c.fixpoint(cenv, func(head *state) (*state, *state) {
-			c.returnTypes = nil
+			c.returnTypes, c.returnNatives = nil, nil
 			c.returnEnvs = nil
 			c.neverEnvs = nil
 			c.yieldKeys, c.yieldValues = nil, nil
@@ -2979,6 +3056,20 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 	} else {
 		ret = refinedReturn(ret, c.returnTypes, c.generator, cenv.dead, x.p())
 	}
+	// What PHP guarantees a call returns: what it guarantees of the values
+	// returned, within the declared type (flow.go).
+	var native types.Type
+	switch {
+	case c.generator || len(c.returnNatives) == 0:
+	case c.returnType != nil:
+		native = refinedReturn(c.returnType, c.returnNatives, false, cenv.dead, x.p())
+	default:
+		native = types.MakeUnion(c.returnNatives...)
+		if !cenv.dead {
+			native = types.Nullable(native)
+		}
+	}
+	x.noteCallNative(e, native, ret)
 	return types.Callable{Closure: true, HasSig: true, Params: cps, Return: ret}
 }
 
@@ -3076,6 +3167,11 @@ func (x *fnCtx) arrowFunc(e *ast.ArrowFunc, env *state, expected types.Type) typ
 	} else {
 		ret = bt
 	}
+	native := c.guaranteedOr(e.Body, bt, cenv)
+	if c.returnType != nil {
+		native = refinedReturn(c.returnType, []types.Type{native}, false, false, x.p())
+	}
+	x.noteCallNative(e, native, ret)
 	return types.Callable{Closure: true, HasSig: true, Params: cps, Return: ret}
 }
 
@@ -3360,17 +3456,22 @@ func (x *fnCtx) match(e *ast.Match, env *state, expected types.Type) types.Type 
 			}
 			armEnv = joinAll(thens...)
 		} else {
-			var ts []types.Type
+			var ts, pts []types.Type
 			impossible := false
 			for _, cond := range arm.Conds {
 				ct := x.expr(cond, armEnv, nil)
+				pts = append(pts, x.guaranteedOr(cond, ct, armEnv))
 				if !types.IsMixed(subject) && !types.IsMixed(ct) && !types.Overlaps(subject, ct, x.p()) {
-					if bytesAgainstText(subject, ct) {
+					switch {
+					case bytesAgainstText(subject, ct):
 						// Both are PHP strings, which may hold the same
 						// bytes: the arm can match, and the finding is
 						// that binary data meets text (strings.md §2).
 						x.report(cond.Span(), P2305, "match arm %s on %s compares binary data with text, which may still hold the same bytes: %s", x.typeName(ct), x.typeName(subject), convertBytesHint(e.Subject, subject, cond))
-					} else {
+					case !x.nativeOverlap(e.Subject, subject, cond, ct, armEnv):
+						// Decided by what PHP guarantees of both, as PHPStan
+						// decides it (match.alwaysFalse) by the native types;
+						// a docblock alone rules the arm out for the flow.
 						x.report(cond.Span(), P2305, "match arm %s can never match %s", x.typeName(ct), x.typeName(subject))
 					}
 					impossible = true
@@ -3380,7 +3481,16 @@ func (x *fnCtx) match(e *ast.Match, env *state, expected types.Type) types.Type 
 			ct := types.MakeUnion(ts...)
 			// An arm that cannot match is reported, not narrowed to never.
 			if !impossible {
-				x.narrowPath(armEnv, e.Subject, types.Intersect(remaining, ct, x.p()), false)
+				// PHP's type of the subject is narrowed by what PHP
+				// guarantees of the arm's values, as PHPStan narrows the
+				// native type: after a match with no default arm the
+				// subject is one of them, and an arm PHP knows as any int,
+				// a docblock's positive-int, narrows nothing.
+				var nt types.Type
+				if native := x.nativeVar(e.Subject, armEnv); native != nil {
+					nt = types.Intersect(native, types.MakeUnion(pts...), x.p())
+				}
+				x.narrowPathNative(armEnv, e.Subject, types.Intersect(remaining, ct, x.p()), nt, false)
 				var thens []*state
 				for _, cond := range arm.Conds {
 					if t := x.testedArm(armEnv, e.Subject, cond); t != nil {

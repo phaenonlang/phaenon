@@ -80,7 +80,7 @@ func TestNeverSubtype(t *testing.T) {
 		{list(order), list(user)},
 		{list(admin), list(order)},
 		{foo, json}, // a final class that does not implement the interface
-		{ClassString{order}, ClassString{user}},
+		{ClassString{Of: order}, ClassString{Of: user}},
 		{StringLit{"c"}, MakeUnion(StringLit{"a"}, StringLit{"b"})},
 		{StringLit{"abc"}, String{Numeric: true}},
 		{Int{20, 30}, Int{0, 10}},
@@ -132,8 +132,8 @@ func TestNeverSubtype(t *testing.T) {
 		{MakeUnion(StringLit{"a"}, StringLit{"b"}), StringLit{"a"}},
 		{TInt, Int{0, 10}},
 		{Int{0, 10}, Int{5, 20}},
-		{ClassString{}, ClassString{user}},
-		{TString, ClassString{user}},
+		{ClassString{}, ClassString{Of: user}},
+		{TString, ClassString{Of: user}},
 		{user, admin}, // the class given may be the subclass expected
 		{order, json}, // a subclass of Order may implement it
 		{list(json), list(order)},

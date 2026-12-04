@@ -104,9 +104,8 @@ function refused(?string $s, bool $b, ?bool $nb, mixed $m, array $a, object $o):
 }
 
 /**
- * A ranged int stepped is a plain int: the checker computes with no
- * range, where PHPStan has int<1, max>, and the use after the step is
- * reported, a false finding the parity table names (checkerAlone).
+ * A ranged int stepped is the range PHPStan computes, null made 1:
+ * non-negative-int|null stepped is int<1, max>, which the return accepts.
  *
  * @param non-negative-int|null $count
  * @return non-negative-int|null
@@ -114,7 +113,7 @@ function refused(?string $s, bool $b, ?bool $nb, mixed $m, array $a, object $o):
 function rangedNullable(?int $count): ?int
 {
     $count++;
-    return $count; // want P2202 "should return int<0, max>|null but returns int"
+    return $count;
 }
 
 /**
@@ -124,7 +123,7 @@ function rangedNullable(?int $count): ?int
 function ranged(int $count): int
 {
     $count++;
-    return $count; // want P2202 "should return int<0, max> but returns int"
+    return $count;
 }
 
 final class Hits
@@ -134,6 +133,6 @@ final class Hits
 
     public function hit(): void
     {
-        $this->hits++; // want P2201 "does not accept int"
+        $this->hits++;
     }
 }

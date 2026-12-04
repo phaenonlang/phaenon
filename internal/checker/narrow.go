@@ -349,7 +349,8 @@ func (x *fnCtx) narrowPath(env *state, e ast.Expr, t types.Type, define bool) {
 		if ok && info.found != nil && types.Equal(info.found, info.t) {
 			found = t
 		}
-		env.vars[p.Name] = varInfo{t: t, maybe: ok && info.maybe && !define, native: narrowNative(info.native, t, x.p()), conds: info.conds, guaranteed: info.guaranteed, rewritten: info.rewritten, found: found, foundTruth: info.foundTruth, held: info.held}
+		env.vars[p.Name] = varInfo{t: t, maybe: ok && info.maybe && !define, native: narrowNative(info.native, t, x.p()), conds: info.conds, guaranteed: info.guaranteed, rewritten: info.rewritten, found: found, foundTruth: info.foundTruth, held: info.held,
+			callNative: info.callNative}
 		if ok {
 			env.applyConds(p.Name, t, x.p())
 		}
@@ -1447,7 +1448,18 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 			// documented int<1, max> leaves PHP's int as it was.
 			x.narrowPathWith(then, target, targetT, func(t types.Type) types.Type { return types.Intersect(t, other, x.p()) }, true)
 			if types.IsSubtype(other, boundsOf(targetT), x.p()) {
-				x.narrowPathWith(els, target, targetT, func(t types.Type) types.Type { return x.subtract(t, other, x.p()) }, false)
+				// Of a value the docblock's type gives as the int, string,
+				// float or enum case compared with, nothing of PHP's type is
+				// left where the identity fails, as PHPStan has it: under
+				// `@param 7 $d` over `int $d`, after `if ($d === 7) {}` PHP's
+				// type is 7. Of true, false and null it keeps the rest.
+				gone := strict && leavesNothing(other) && isNeverType(x.subtract(targetT, other, x.p()))
+				x.narrowPathWith(els, target, targetT, func(t types.Type) types.Type {
+					if gone {
+						return types.TNever
+					}
+					return x.subtract(t, other, x.p())
+				}, false)
 			} else {
 				x.narrowPath(els, target, x.subtract(targetT, other, x.p()), false)
 			}
@@ -1851,10 +1863,12 @@ func (x *fnCtx) ordering(e *ast.Binary, env *state) (then, els *state) {
 	x.objectNumberComparison(e.Op, lt, rt, e.S)
 	then, els = env.clone(), env.clone()
 	// A range from a docblock (`@param positive-int`) is not certain: PHP
-	// may still pass what the check refuses (checker.md §9).
-	certain := types.Equal(x.nativeOr(e.Left, lt, env), lt) && types.Equal(x.nativeOr(e.Right, rt, env), rt)
-	if li, ok := lt.(types.Int); ok && certain {
-		if ri, ok := rt.(types.Int); ok {
+	// may still pass what the check refuses (checker.md §9). What PHP
+	// guarantees of the operands decides, as the native types decide it to
+	// PHPStan: a native int narrowed by a test, or computed from count().
+	nl, nr := x.nativeOr(e.Left, lt, env), x.nativeOr(e.Right, rt, env)
+	if li, ok := nl.(types.Int); ok && intOnly(lt) {
+		if ri, ok := nr.(types.Int); ok && intOnly(rt) {
 			if always, value := orderingOutcome(e.Op, li, ri); always {
 				x.report(e.S, P2402, "comparison between %s and %s is always %v", x.typeName(lt), x.typeName(rt), value)
 				if value {
@@ -1967,6 +1981,18 @@ func (x *fnCtx) rangeNarrow(env *state, target ast.Expr, t, bound types.Type, op
 	if narrowed {
 		x.narrowPath(env, target, out, false)
 	}
+}
+
+// leavesNothing reports a literal of which PHPStan leaves nothing of the
+// native type where an identity with it fails, the docblock's type being
+// that literal: an int, a string, a float or an enum case, not true, false
+// or null, of which it keeps the rest of the type.
+func leavesNothing(t types.Type) bool {
+	switch t.(type) {
+	case types.Int, types.StringLit, types.FloatLit, types.EnumCase:
+		return true
+	}
+	return false
 }
 
 // comparedAway is what PHPStan takes from a value `$x op b` holds of
@@ -2381,13 +2407,15 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	x.call(e, env, nil)
 	x.condValueType = types.TBool
 	at := x.pathType(arg, env)
+	h := x.calledFrom()
 	then, els = env.clone(), env.clone()
 	var nthen, nels types.Type
 	if nold := x.nativeVar(arg, env); nold != nil {
-		nthen, nels = types.Intersect(nold, target, x.p()), x.subtract(nold, target, x.p())
+		nthen, nels = types.Intersect(nold, target, h), x.subtract(nold, target, h)
 	}
-	x.narrowPathNative(then, arg, types.Intersect(at, target, x.p()), nthen, true)
-	x.narrowPathNative(els, arg, x.subtract(at, target, x.p()), nels, false)
+	atElse := x.subtract(at, target, h)
+	x.narrowPathNative(then, arg, types.Intersect(at, target, h), nthen, true)
+	x.narrowPathNative(els, arg, atElse, nels, false)
 	if isNullType(target) {
 		// Where is_null() fails the value is not null. Other predicates are
 		// not exact both ways: is_resource() fails on a closed resource.
@@ -2396,19 +2424,76 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	nt := x.nativeOr(arg, at, env)
 	if !types.IsMixed(at) {
 		held := x.heldExpression(arg, env)
-		if _, isNever := types.Intersect(at, target, x.p()).(types.Never); isNever {
+		// A test is always true where it leaves nothing for its false
+		// branch: a callable's array form that may name no method is taken
+		// where a callable is expected and still leaves itself there. The
+		// array written in the call, `is_callable([$o, 'm'])`, is a test of
+		// the method in PHPStan (method_exists()), which never calls it
+		// always true.
+		inline := arg
+		for {
+			p, ok := inline.(*ast.Paren)
+			if !ok {
+				break
+			}
+			inline = p.Expr
+		}
+		_, literal := inline.(*ast.ArrayLit)
+		if _, isNever := types.Intersect(at, target, h).(types.Never); isNever {
 			x.condValueType = types.TFalse
-			if _, never := types.Intersect(nt, target, x.p()).(types.Never); never && !types.IsMixed(nt) && !held {
+			if _, never := types.Intersect(nt, target, h).(types.Never); never && !types.IsMixed(nt) && !held {
 				x.report(e.S, P2402, "%s() on %s is always false", name, x.typeName(at))
 			}
-		} else if types.IsSubtype(at, target, x.p()) && !isParamType(at) {
+		} else if types.IsSubtype(at, target, h) && isNeverType(atElse) && !isParamType(at) {
 			x.condValueType = types.TTrue
-			if !types.IsMixed(nt) && types.IsSubtype(nt, target, x.p()) && !held {
+			if !types.IsMixed(nt) && types.IsSubtype(nt, target, h) && isNeverType(x.subtract(nt, target, h)) && !held && !(literal && name == "is_callable") {
 				x.report(e.S, P2402, "%s() on %s is always true", name, x.typeName(at))
 			}
 		}
 	}
 	return then, els, true
+}
+
+// calledFrom is the program as a test of a callable made in this body
+// sees it: with the class whose scope the body runs in and whether it has
+// $this (types.CalledFrom). A trait's body runs in the scope of each class
+// that uses it, through another trait too, but for one whose own method
+// replaces the trait's (runsBody), as traitUserConstants reads them
+// (types.CalledFromTrait). An anonymous class is asked of the hierarchy by
+// no name, and its scope is not known.
+func (x *fnCtx) calledFrom() types.Hierarchy {
+	c := x.class
+	switch {
+	case c == nil || c.Anonymous:
+		return types.CalledFrom(x.p(), "", !x.static)
+	case c.Kind == ast.KindTrait:
+		method := x.method
+		for e := x; method == nil && e.enclosing != nil; e = e.enclosing {
+			method = e.enclosing.method
+		}
+		seen := map[string]bool{}
+		var users []string
+		var walk func(t *program.Class)
+		walk = func(t *program.Class) {
+			if seen[strings.ToLower(t.Name)] {
+				return
+			}
+			seen[strings.ToLower(t.Name)] = true
+			for _, u := range x.p().TraitUsers(t.Name) {
+				u.Signature()
+				switch {
+				case method != nil && !runsBody(u, method):
+				case u.Kind == ast.KindTrait:
+					walk(u)
+				default:
+					users = append(users, u.Name)
+				}
+			}
+		}
+		walk(c)
+		return types.CalledFromTrait(x.p(), c.Name, users, !x.static)
+	}
+	return types.CalledFrom(x.p(), c.Name, !x.static)
 }
 
 // subtract is types.Subtract with enums expanded into their cases first, so
@@ -2777,22 +2862,26 @@ func (x *fnCtx) applyAsserts(ce callee, env *state) (then, els *state) {
 			continue
 		}
 		cur := x.pathType(target, env)
-		narrowed := types.Intersect(cur, t, x.p())
-		if a.Exact {
-			narrowed = t
-		}
-		subtracted := x.subtract(cur, t, x.p())
-		if a.Negated {
-			narrowed, subtracted = subtracted, narrowed
+		// PHP's type of a variable a docblock refines is narrowed by the
+		// tag too, as PHPStan narrows the native type by what an assertion
+		// specifies: `assertPositive($v)` makes PHP's int an int<1, max>.
+		narrow := func(m types.Type) types.Type {
+			if a.Negated {
+				return x.subtract(m, t, x.p())
+			}
+			if a.Exact {
+				return t
+			}
+			return types.Intersect(m, t, x.p())
 		}
 		switch {
 		case a.IfTrue:
-			x.narrowPath(then, target, narrowed, true)
+			x.narrowPathWith(then, target, cur, narrow, true)
 		case a.IfFalse:
-			x.narrowPath(els, target, narrowed, true)
+			x.narrowPathWith(els, target, cur, narrow, true)
 		default:
-			x.narrowPath(then, target, narrowed, true)
-			x.narrowPath(els, target, narrowed, true)
+			x.narrowPathWith(then, target, cur, narrow, true)
+			x.narrowPathWith(els, target, cur, narrow, true)
 		}
 	}
 	return then, els
