@@ -602,6 +602,16 @@ var checkerAlone = map[string][]struct {
 		{P2202, []int{49}, notToldApartYet, "(string) of a key that is an int stays an int key; PHPStan reads it as a string key"},
 		{P2103, []int{147, 149}, notToldApartYet, "the same"},
 	},
+	"php-functions-keep-refinements.phn": {
+		{P2202, []int{164, 173, 182, 330}, notToldApartYet, "a result returned where a non-empty-string or a non-falsy-string is declared " +
+			"that PHPStan's return type extensions call so and PHP does not: substr('a', -1, 0) is '', str_replace(['a', 'b'], ['x'], 'b') " +
+			"is '', implode(',', ['']) is '', and sprintf('%2c', 48) is '0', as %c takes no width. " +
+			"The finding is true, and the return is no place that proves PHPStan's type of the call wrong"},
+		{P2202, []int{200}, notToldApartYet, "mb_ functions of a string that is no literal, which PHPStan reads in UTF-8: mbstring's default " +
+			"encoding and its substitute character are whatever the program sets; with UTF-7 the default, mb_strtolower('+') is '', and " +
+			"after mb_substitute_character('none') mb_strtolower(\"\\x80\", 'UTF-8') is ''. " +
+			"The finding is true, and the return is no place that proves PHPStan's type of the call wrong"},
+	},
 	"override-interfaces.phn": {{P2502, []int{30, 114, 252, 272}, rewrittenAway, "a parameter narrower than the one it overrides, compiled to the wider type: " +
 		"`at(int $index)` under `at(string $index)` to int|string, a constructor's `string $key` under `int $id` likewise"}},
 	"override-static.phn": {{P2502, []int{84, 104, 129, 174, 214}, rewrittenAway, "a static method's `(): iterable` over `(): array`, compiled to array; `array $x` under `iterable $x`, " +

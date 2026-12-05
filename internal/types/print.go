@@ -253,18 +253,40 @@ func (pr *printer) print(t Type, nested bool) {
 			b.WriteString("callable-string")
 		case t.DecimalInt:
 			b.WriteString("decimal-int-string")
-		case t.Numeric:
-			b.WriteString("numeric-string")
-		case t.Literal:
-			b.WriteString("literal-string")
-		case t.Lowercase && t.NonEmpty:
-			b.WriteString("non-empty-lowercase-string")
-		case t.Lowercase:
-			b.WriteString("lowercase-string")
-		case t.NonEmpty:
-			b.WriteString("non-empty-string")
 		default:
-			b.WriteString("string")
+			// Each refinement, joined as PHPStan joins them, so that a
+			// literal-string or a numeric-string that is lowercase says so.
+			var parts []string
+			if t.Literal {
+				parts = append(parts, "literal-string")
+			}
+			if t.Lowercase {
+				parts = append(parts, "lowercase-string")
+			}
+			switch {
+			case t.Numeric:
+				parts = append(parts, "numeric-string")
+			case t.NonEmpty:
+				parts = append(parts, "non-empty-string")
+			}
+			switch len(parts) {
+			case 0:
+				b.WriteString("string")
+			case 1:
+				b.WriteString(parts[0])
+			default:
+				if parts[0] == "lowercase-string" && parts[1] == "non-empty-string" && len(parts) == 2 {
+					b.WriteString("non-empty-lowercase-string")
+					break
+				}
+				if nested {
+					b.WriteString("(")
+				}
+				b.WriteString(strings.Join(parts, "&"))
+				if nested {
+					b.WriteString(")")
+				}
+			}
 		}
 	case StringLit:
 		v := t.V
