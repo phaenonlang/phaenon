@@ -838,7 +838,7 @@ function appendInLoop(array $users, array $found): void
     }
     takesList($names);
     takesInt($n);
-    takesString($n); // want P2103 "int given"
+    takesString($n); // want P2103 "int<0, max> given"
 }
 
 /** @param list<User> $active */

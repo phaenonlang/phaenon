@@ -3,6 +3,7 @@ package types
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -253,18 +254,40 @@ func (pr *printer) print(t Type, nested bool) {
 			b.WriteString("callable-string")
 		case t.DecimalInt:
 			b.WriteString("decimal-int-string")
-		case t.Numeric:
-			b.WriteString("numeric-string")
-		case t.Literal:
-			b.WriteString("literal-string")
-		case t.Lowercase && t.NonEmpty:
-			b.WriteString("non-empty-lowercase-string")
-		case t.Lowercase:
-			b.WriteString("lowercase-string")
-		case t.NonEmpty:
-			b.WriteString("non-empty-string")
 		default:
-			b.WriteString("string")
+			// Each refinement, joined as PHPStan joins them, so that a
+			// literal-string or a numeric-string that is lowercase says so.
+			var parts []string
+			if t.Literal {
+				parts = append(parts, "literal-string")
+			}
+			if t.Lowercase {
+				parts = append(parts, "lowercase-string")
+			}
+			switch {
+			case t.Numeric:
+				parts = append(parts, "numeric-string")
+			case t.NonEmpty:
+				parts = append(parts, "non-empty-string")
+			}
+			switch len(parts) {
+			case 0:
+				b.WriteString("string")
+			case 1:
+				b.WriteString(parts[0])
+			default:
+				if parts[0] == "lowercase-string" && parts[1] == "non-empty-string" && len(parts) == 2 {
+					b.WriteString("non-empty-lowercase-string")
+					break
+				}
+				if nested {
+					b.WriteString("(")
+				}
+				b.WriteString(strings.Join(parts, "&"))
+				if nested {
+					b.WriteString(")")
+				}
+			}
 		}
 	case StringLit:
 		v := t.V
@@ -273,6 +296,14 @@ func (pr *printer) print(t Type, nested bool) {
 		}
 		b.WriteString(quoteString(v))
 	case ClassString:
+		// callable&class-string, as PHPStan writes the one is_callable()
+		// found callable.
+		if t.Callable {
+			if nested {
+				b.WriteString("(")
+			}
+			b.WriteString("callable&")
+		}
 		if pr.phaenon {
 			b.WriteString("class")
 		} else {
@@ -282,6 +313,9 @@ func (pr *printer) print(t Type, nested bool) {
 			b.WriteString("<")
 			pr.print(t.Of, false)
 			b.WriteString(">")
+		}
+		if t.Callable && nested {
+			b.WriteString(")")
 		}
 	case Array:
 		switch {
@@ -425,8 +459,10 @@ func (pr *printer) print(t Type, nested bool) {
 		// A signature's return type takes what follows it. In the text
 		// PHPStan reads, a callable among the members of a union or an
 		// intersection stands in parentheses, `(\Closure(int): int)|null`,
-		// and so does a return type that is one.
-		if nested && t.HasSig && pr.qualified {
+		// and so does a return type that is one; a message writes it so too,
+		// as PHPStan's do, where `callable(int): string|null` would read as
+		// a callable that may return null.
+		if nested && t.HasSig && !pr.phaenon {
 			b.WriteString("(")
 			defer b.WriteString(")")
 		}
@@ -500,15 +536,27 @@ func (pr *printer) print(t Type, nested bool) {
 				return
 			}
 		}
+		// Members that differ in nothing the spelling shows, two closures
+		// of one signature of which one carries what its by-reference
+		// parameter leaves (CallableParam.Out), are written once.
+		var members []string
+		for _, m := range t.Types {
+			var mb strings.Builder
+			sub := *pr
+			sub.b = &mb
+			sub.print(m, true)
+			if !slices.Contains(members, mb.String()) {
+				members = append(members, mb.String())
+			}
+		}
+		if len(members) == 1 {
+			b.WriteString(members[0])
+			return
+		}
 		if nested {
 			b.WriteString("(")
 		}
-		for i, m := range t.Types {
-			if i > 0 {
-				b.WriteString("|")
-			}
-			pr.print(m, true)
-		}
+		b.WriteString(strings.Join(members, "|"))
 		if nested {
 			b.WriteString(")")
 		}
