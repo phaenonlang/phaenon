@@ -688,10 +688,9 @@ var checkerAlone = map[string][]struct {
 		"as a statement of its own, the body's last, and PHPStan reports the end at the comment's line (allowAt)"}},
 
 	"by-ref-parameter-type.phn": {
-		{P2214, []int{438, 444, 450}, falseFinding, "arithmetic on a by-reference parameter declared int<0, max>, a step, a compound assignment " +
-			"and a sum assigned back alike: PHPStan computes the range it leaves, int<1, max> and int<2, max>, and the checker's arithmetic on a range is int"},
-		{P2214, []int{470}, falseFinding, "the second write under a variable key on a list of shapes: the first leaves an array of int keys, no list, " +
-			"where PHPStan keeps the list (its id optional, which both report there), and the second, which PHPStan passes with the id written, is no list again"},
+		{P2214, []int{469}, notToldApartYet, "the second write under a variable key on a list of shapes: the key need not be the list's next, so php leaves " +
+			"an array of int keys and no list (array_is_list() is false after finished($tasks, 100)), where PHPStan keeps the list and passes, the id written; " +
+			"the type written is the checker's of a value, no proof that PHPStan has nothing to say"},
 	},
 
 	"kept-conditions.phn": {

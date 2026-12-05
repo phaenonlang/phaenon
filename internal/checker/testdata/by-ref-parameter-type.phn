@@ -424,44 +424,43 @@ function filled(array &$opts): void
     $opts['level'] ??= 'info';
 }
 
-// ---- arithmetic on a range the declaration states: PHPStan computes the
-// range the arithmetic leaves, `int<1, max>` after `$count++` on an
-// `int<0, max>`, and passes these; the checker's arithmetic on a range is
-// int, a step, a compound assignment and any other sum alike, on the
-// parameter or an entry of it, and an int is no int<0, max>. False
-// findings, held in the parity run's table until the lattice computes
-// with ranges. A step that leaves the range is reported by both.
+// ---- arithmetic on a range the declaration states: the range the
+// arithmetic leaves is computed, `int<1, max>` after `$count++` on an
+// `int<0, max>`, a step, a compound assignment and a sum assigned back
+// alike, and it fits the declaration. A step that leaves the range is
+// reported, with the range it leaves.
 
 /** @param int<0, max> $count */
 function counts(int &$count): void
 {
-    $count++; // want P2214 "writes int to it here"
+    $count++;
 }
 
 /** @param int<0, max> $count */
 function countsBy(int &$count): void
 {
-    $count += 2; // want P2214 "writes int to it here"
+    $count += 2;
 }
 
 /** @param int<0, max> $count */
 function countsBySum(int &$count): void
 {
-    $count = $count + 1; // want P2214 "writes int to it here"
+    $count = $count + 1;
 }
 
 /** @param positive-int $n */
 function leavesTheRange(int &$n): void
 {
-    $n--; // want P2214 "writes int to it here"
+    $n--; // want P2214 "writes int<0, max> to it here"
 }
 
-// ---- a write under a variable key on a list: PHPStan keeps the list,
-// the inner array's id optional, which the first write is reported for;
-// the checker makes it an array of int keys, no list, and reports the
-// second write too, which PHPStan passes, its id written. The second is a
-// false finding, held in the parity run's table until such a write keeps
-// a list.
+// ---- a write under a variable key on a list: the key need not be the
+// list's next, so the write leaves an array of int keys and no list, as
+// php has it: after `finished($tasks, 100)` on a list of one,
+// array_is_list($tasks) is false. PHPStan keeps the list, reports the
+// first write for the inner array's id, optional there, and passes the
+// second, its id written. The checker reports both for the list, and the
+// second stands in the parity run's table as a finding PHPStan lacks.
 
 /** @param list<array{id: int, state: 'new'|'done'}> $tasks */
 function finished(array &$tasks, int $i): void
