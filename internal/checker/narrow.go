@@ -292,12 +292,21 @@ func (x *fnCtx) narrowPath(env *state, e ast.Expr, t types.Type, define bool) {
 		}
 	case *ast.Index:
 		// `is_string($data[$field])` with $field one of a few literals (a
-		// foreach over them) narrows each of those offsets, as PHPStan does.
+		// foreach over them) narrows each of those offsets, taken as
+		// tested, each by what the test leaves of its own type
+		// (eachOffsetMet): t is what it leaves of their union, and
+		// `$row[$field] === null` failing leaves `name: string|null` a
+		// string and `age: int|null` an int, not each an int|string.
 		if v, ok := p.Index.(*ast.Variable); ok {
 			if base, ok := x.pathKey(p.Array); ok {
-				if keys := literalOffsetKeys(x.pathType(v, env)); keys != nil {
-					for _, k := range keys {
-						env.setPath(base+k, t)
+				kt := x.pathType(v, env)
+				if keys := literalOffsetKeys(kt); keys != nil {
+					if len(keys) == 1 {
+						env.setPath(base+keys[0], t)
+					} else {
+						for i, nt := range x.eachOffsetMet(env, p, base, kt, t) {
+							env.setPath(base+keys[i], nt)
+						}
 					}
 					// And the offset as written, which a write under the
 					// same variable sets too: a join of the two keeps it,
@@ -483,6 +492,124 @@ func literalOffsetKeys(t types.Type) []string {
 	}
 	return keys
 }
+
+// eachOffsetMet is, for each literal kt holds (in literalOffsetKeys'
+// order), what t, a test's result for e, leaves of the offset that literal
+// names: the offset's own type met with t, which is what the test leaves
+// of it, a member of the union t was narrowed from. It is t, as before,
+// wherever the meet could say more than the test does:
+//   - t or the offset's type is mixed, holds mixed, or mentions a type
+//     parameter: the test could not take from it what it rules out (no
+//     null from mixed), and the meet would keep that in the offset;
+//   - the meet is one value (null, a literal, an enum case): a later
+//     identity test of the offset makes PHP's type of it that value, and
+//     decides every test after it, where t decides none;
+//   - the meet is empty: the offset's documented type has no value the
+//     test lets through, so a value that got past the test under its key
+//     is one the docblock does not describe.
+func (x *fnCtx) eachOffsetMet(env *state, e *ast.Index, base string, kt, t types.Type) []types.Type {
+	members := types.Members(kt)
+	out := make([]types.Type, len(members))
+	for i := range out {
+		out[i] = t
+	}
+	if untakenFrom(t) {
+		return out
+	}
+	// An offset is read as pathType reads it: its narrowed path, or the
+	// entry of a variable's shape, or else from one copy of env for all of
+	// them, as a copy per key costs a long function's every path that
+	// many times over.
+	var scratch *state
+	saved := x.c.mark()
+	var shape *types.Shape
+	if v, ok := e.Array.(*ast.Variable); ok && v.Name != "this" && !superglobal(v.Name) && !x.byRef[v.Name] {
+		if info, ok := env.get(v.Name); ok {
+			if s, ok := info.t.(types.Shape); ok {
+				shape = &s
+			}
+		}
+	}
+	for i, m := range members {
+		// The offset's path, as pathKey spells `$row['name']`, `$row[3]`.
+		var spelt string
+		switch m := m.(type) {
+		case types.StringLit:
+			spelt = storedKey(m.V)
+		case types.Int:
+			if m.Lo != m.Hi || m.Lo == math.MinInt64 {
+				continue
+			}
+			spelt = strconv.FormatInt(m.Lo, 10)
+		default:
+			continue
+		}
+		own, found := env.getPath(base + "[" + spelt + "]")
+		if !found && shape != nil {
+			if entry, ok := constantEntry(*shape, m); ok && !entry.Optional {
+				own, found = entry.Type, true
+			}
+		}
+		if !found {
+			var key ast.Expr
+			switch m := m.(type) {
+			case types.StringLit:
+				key = &ast.StringLit{S: e.Index.Span(), Raw: "'" + quoteEscaper.Replace(m.V) + "'"}
+			case types.Int:
+				key = &ast.IntLit{S: e.Index.Span(), Raw: strconv.FormatInt(m.Lo, 10)}
+				if m.Lo < 0 {
+					key = &ast.Unary{S: e.Index.Span(), Op: token.Kind('-'), Expr: &ast.IntLit{S: e.Index.Span(), Raw: strconv.FormatInt(-m.Lo, 10)}}
+				}
+			}
+			if scratch == nil {
+				scratch = env.clone()
+			}
+			own = x.exprLenient(&ast.Index{S: e.S, Array: e.Array, Index: key}, scratch)
+		}
+		if untakenFrom(own) {
+			continue
+		}
+		if met := offsetMeet(own, t, x.p()); !isNeverType(met) && !oneValue(met) {
+			out[i] = met
+		}
+	}
+	x.c.rollback(saved)
+	return out
+}
+
+// offsetMeet is types.Intersect(own, t) where t is neither mixed nor
+// holds a type parameter, without the work for the members of own that t
+// holds as they are, which stay, or for a null t does not hold, which
+// goes: a test's result for several offsets is a long union, met with
+// each of them.
+func offsetMeet(own, t types.Type, h types.Hierarchy) types.Type {
+	tm := types.Members(t)
+	var out, rest []types.Type
+	for _, m := range types.Members(own) {
+		switch {
+		case slices.ContainsFunc(tm, func(n types.Type) bool { return types.Equal(m, n) }):
+			out = append(out, m)
+		case isNullType(m):
+		default:
+			rest = append(rest, m)
+		}
+	}
+	if len(rest) > 0 {
+		out = append(out, types.Intersect(types.MakeUnion(rest...), t, h))
+	}
+	return types.MakeUnion(out...)
+}
+
+// untakenFrom reports a type a test may leave as it was where it rules
+// something out: mixed, a union that holds it, or one that mentions a type
+// parameter.
+func untakenFrom(t types.Type) bool {
+	return slices.ContainsFunc(types.Members(t), types.IsMixed) || mentionsParam(t)
+}
+
+// quoteEscaper writes a string's value as the body of a single-quoted
+// literal.
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
 
 // narrowPathNative is narrowPath with the variable's PHP type narrowed by
 // the same operation: nt is what the operation leaves of the PHP type, nil
@@ -1491,6 +1618,13 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 					}
 					return x.subtract(t, other, x.p())
 				}, false)
+			} else if native := x.nativeVar(target, env); native != nil && isNullType(other) && types.IsNullable(native) {
+				// A null PHP's type holds and the checker's does not, as
+				// after `$this->n--;` of a ?int, which PHP leaves null: the
+				// failing test takes it from PHP's type, as PHP does, for a
+				// property or an offset as for a variable, so that the way
+				// the test found it null and this one join to PHP's ?int.
+				x.narrowPathNative(els, target, x.subtract(targetT, other, x.p()), types.StripNull(native), false)
 			} else {
 				x.narrowPath(els, target, x.subtract(targetT, other, x.p()), false)
 			}

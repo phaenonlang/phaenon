@@ -1,8 +1,9 @@
 namespace IntRangeArithmetic;
 
 // Arithmetic on an integer range gives the range PHPStan computes
-// (InitializerExprTypeResolver::integerRangeMath and getModType), and what
-// PHP guarantees of it is the same arithmetic on what PHP guarantees of the
+// (InitializerExprTypeResolver::integerRangeMath and getModType), with the
+// values PHP gives where PHPStan's range leaves some out, and what PHP
+// guarantees of it is the same arithmetic on what PHP guarantees of the
 // operands: a range computed from count(), strlen(), a literal or a native
 // test decides a comparison and a test of truthiness, one computed from a
 // docblock's range does not, as PHPStan decides them by the native types
@@ -391,4 +392,138 @@ function identityOfAComputedLiteral(int $d): void
     $v = $d - 7;
     if ($v === 0) { echo 1; }
     if ($v) { echo 2; } // want P2402 "always false (0)", P2401
+}
+
+// A difference holds every value PHP gives: a single integer less a range
+// open below, or open above from below 0, is no longer everything up to
+// that integer. PHPStan types `5 - $d`, `5 - (count($xs) - 3)` and the
+// `-=` as int<min, 5>, which leaves out what PHP gives (8 for three
+// entries, and for none), so that its "always false" on `> 5` and "always
+// true" on `<= 5` are untrue (phpstan_test.go, allowAt). All up to
+// PHP_INT_MIN was PHP_INT_MIN itself, of which PHP gives more; less a
+// range open below, PHP_INT_MIN stays between PHP_INT_MIN and 0.
+/** @param list<int> $xs */
+function differences(array $xs): void
+{
+    $d = -count($xs);
+    $e = 5 - $d;
+    if ($e > 5) { echo 1; }
+    if ($e <= 5) { echo 2; }
+    $f = 5 - (count($xs) - 3);
+    if ($f > 5) { echo 3; }
+    if ($f > 8) { return; } // want P2402 "between int<min, 8> and 8 is always false", P2401
+    $g = 5;
+    $g -= $d;
+    if ($g > 5) { echo 4; }
+    $h = 5 - count($xs);
+    if ($h > 5) { return; } // want P2402 "between int<min, 5> and 5 is always false", P2401
+    $v = PHP_INT_MIN;
+    $v -= $d;
+    if ($v > PHP_INT_MIN) { echo 5; }
+    $min = PHP_INT_MIN;
+    if ($min - $d <= 0) { echo 6; } // want P2402 "between int<min, 0> and 0 is always true"
+}
+
+// A loop left by its condition leaves the counter what the failing
+// condition leaves of it, descending too; after a break the condition did
+// not fail, and nothing is claimed. PHPStan joins the value the counter
+// started with, an int, and leaves the first two open.
+/** @param list<int> $xs */
+function leftDownwards(array $xs, int $n): void
+{
+    for ($y = count($xs) - 1; $y >= 0; $y--) {
+        echo $xs[$y] ?? 0;
+    }
+    if ($y >= 0) { return; } // want P2402 "between int<min, -1> and 0 is always false", P2401
+    for ($t = count($xs); $t > 0; $t--) {
+        echo $t;
+    }
+    if ($t > 0) { return; } // want P2402 "between int<min, 0> and 0 is always false", P2401
+    for ($s = count($xs) + 5; $s >= 5; --$s) {
+        echo $s;
+    }
+    if ($s >= 5) { return; } // want P2402 "between int<min, 4> and 5 is always false", P2401
+    for ($a = 3; $a > 0; $a--) {
+        for ($c = $a; $c > 0; $c--) {
+            echo $c;
+        }
+        if ($c > 0) { return; } // want P2402 "between int<min, 0> and 0 is always false", P2401
+    }
+    for ($b = $n; $b > 0; $b--) {
+        if ($b === 3) {
+            break;
+        }
+    }
+    if ($b > 0) { echo 1; }
+    if ($b === 3) { echo 2; }
+    for ($u = count($xs) - 1; $u >= 0; $u--) {
+        if ($xs[$u] ?? 0) {
+            break;
+        }
+    }
+    if ($u >= 0) { echo 3; }
+}
+
+// Only a condition comparing the counter with a bound PHP guarantees
+// leaves the counter's first value narrowed. A bound a docblock alone
+// gives, or an identity, leaves the loop as PHPStan leaves it, the first
+// value joined as it is: a caller may pass 0, or 50, and no test after
+// these loops is decided.
+/**
+ * @param positive-int $p
+ * @param int<5, 10> $n
+ */
+function boundADocblockGives(int $p, int $n): void
+{
+    for ($i = 0; $i < $p; $i++) {
+        echo $i;
+    }
+    if ($i > 0) { echo 1; }
+    for ($k = 20; $k > $n; $k--) {
+        echo $k;
+    }
+    if ($k <= 10) { echo 2; }
+    for ($j = 0; $j !== $p; $j++) {
+        echo $j;
+    }
+    if ($j > 0) { echo 3; }
+}
+
+// PHP leaves null as it is on a decrement, of a property or a static
+// property as of a variable: a test of null after it decides nothing,
+// however many there are, where PHPStan calls each impossible
+// (phpstan_test.go, allowAt). A test that found the value not null still
+// decides one within it.
+final class Countdown
+{
+    public ?int $left = null;
+
+    public static ?int $shared = null;
+
+    public function tick(): void
+    {
+        $this->left--; // want P2301 "cannot decrement int|null"
+        if ($this->left === null) { echo 1; }
+        if ($this->left === null) { echo 2; }
+        if ($this->left !== null) {
+            if ($this->left === null) { return; } // want P2305 "between int and null is always false"
+        }
+        self::$shared--; // want P2301 "cannot decrement int|null"
+        if (self::$shared !== null) { echo 3; }
+        if (self::$shared === null) { echo 4; }
+    }
+}
+
+// A static property's message names the type it is declared, and not the
+// one a step left it.
+final class Tally
+{
+    /** @var int<0, max> */
+    public static int $seen = 0;
+
+    public static function back(): void
+    {
+        self::$seen++;
+        self::$seen -= 3; // want P2201 "property IntRangeArithmetic\Tally::$seen (int<0, max>) does not accept int<-2, max>"
+    }
 }
