@@ -1,25 +1,25 @@
 {
-    "version": "0.8.0",
+    "version": "0.8.1",
     "assets": {
         "darwin-amd64": {
             "file": "phn-darwin-amd64",
-            "sha256": "e2419c5be7645f6334ca83797df3dae7347a0bfe958bdc8cc0c22a855796cf5c"
+            "sha256": "527548290e9638049f6bc0660ca73420a3bcd53d866232bfbafbb0135a7520d9"
         },
         "darwin-arm64": {
             "file": "phn-darwin-arm64",
-            "sha256": "e0c8ee773890af19d02d1b4d52251069182082691422c2945a2a2a9fa44b7fbd"
+            "sha256": "7c06c9a36e22d9143587647411a4a4d562c54d0aa608032bee4fda01b9427578"
         },
         "linux-amd64": {
             "file": "phn-linux-amd64",
-            "sha256": "241b82cd207a533b256f21234bab49771393582f12a6f26e203f0c83a8bd6bc4"
+            "sha256": "f967b30d2f0cabc916cf321c8ec95ed751aa244f8332aa24df8cbbb62c977d6d"
         },
         "linux-arm64": {
             "file": "phn-linux-arm64",
-            "sha256": "9fe51eaa1e2b1d98a8b1a16c2647f7773b4e7fd07afcdd8e3b31e5ec90ff9ccc"
+            "sha256": "f57a1faacc61737d64b17d7a4a8601e7e9b4ac79ee96e7a7d9762bcf99d018b4"
         },
         "wasm": {
             "file": "phn.wasm.gz",
-            "sha256": "2da74ea0a3fca13b0218ed5cd938e41cd483c31ebd48aefc9b7424d9a643712f"
+            "sha256": "2d301171240f970ef15626d5fd83403d57345c10c2605491d121c288d4a574b1"
         },
         "wasm-exec": {
             "file": "wasm_exec.js",
@@ -27,7 +27,7 @@
         },
         "windows-amd64": {
             "file": "phn-windows-amd64.exe",
-            "sha256": "477effb551c5b3d1d5caca114658b8c2f88dec95783582ace6f39076a7e7abbb"
+            "sha256": "3de5dcb156c33dd051144dca2284bd2a03803f6b9ffecf6edd2f5579de7e388a"
         }
     }
 }
