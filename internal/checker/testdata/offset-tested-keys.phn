@@ -1,0 +1,297 @@
+namespace App\OffsetTestedKeys;
+
+// A test of `$row[$field]`, with $field one of a few literal keys, narrows
+// each offset the key may name by what the test leaves of that offset's own
+// type: past `$row[$field] === null` in a loop over 'name' and 'age', name
+// is a string and age an int, as at the end of PHPStan's run of the loop
+// once per key, not each an int|string. Each offset the key may name is
+// taken as tested, also where the key is a parameter or the read is in the
+// loop's body, where PHPStan, which narrows the expression alone, reports
+// the offset untested (allowAt). Plain PHP, so that PHPStan reads this file
+// as written.
+
+function takesString(string $s): void
+{
+}
+
+function takesInt(int $i): void
+{
+}
+
+/**
+ * @param non-empty-string $s
+ */
+function takesNonEmpty(string $s): void
+{
+}
+
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function validated(array $row): string
+{
+    foreach (['name', 'age'] as $field) {
+        if ($row[$field] === null) {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    takesInt($row['age']);
+    takesString($row['age']); // want P2103 "expects string, int given"
+    return $row['name'];
+}
+
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function notNull(array $row): void
+{
+    foreach (['name', 'age'] as $field) {
+        if (!isset($row[$field])) {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    takesString($row['name']);
+    takesInt($row['age']);
+    takesInt($row['name']); // want P2103 "expects int, string given"
+}
+
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function notEmpty(array $row): void
+{
+    foreach (['name', 'age'] as $field) {
+        if (empty($row[$field])) {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    takesNonEmpty($row['name']);
+    takesInt($row['age']);
+}
+
+/**
+ * @param array{a: string|int, b: string|null} $row
+ */
+function strings(array $row): void
+{
+    foreach (['a', 'b'] as $field) {
+        if (!\is_string($row[$field])) {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    takesString($row['a']);
+    takesString($row['b']);
+}
+
+/**
+ * @param array{a: \DateTime|null, b: \DateTimeImmutable|string} $row
+ */
+function dates(array $row): string
+{
+    foreach (['a', 'b'] as $field) {
+        if (!$row[$field] instanceof \DateTimeInterface) {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    $row['a']->setTime(0, 0);
+    return $row['b']->format('Y');
+}
+
+/**
+ * @param array{a: string, b: int|string} $row
+ */
+function compared(array $row): void
+{
+    foreach (['a', 'b'] as $field) {
+        if ($row[$field] === '') {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    takesNonEmpty($row['a']);
+    takesString($row['b']); // want P2103 "expects string, int|non-empty-string given"
+}
+
+// The offset as written holds what the test leaves of the union.
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function asWritten(array $row): void
+{
+    foreach (['name', 'age'] as $field) {
+        if ($row[$field] !== null) {
+            takesString($row[$field]); // want P2103 "expects string, int|string given"
+        }
+    }
+}
+
+final class Holder
+{
+    public const array FIELDS = ['name', 'age'];
+
+    /**
+     * @var array{name: string|null, age: int|null}
+     */
+    public array $row = ['name' => null, 'age' => null];
+
+    /**
+     * @var array{-1: string|null, 1: int|null}
+     */
+    public static array $signed = [-1 => null, 1 => null];
+
+    public function property(): string
+    {
+        foreach (self::FIELDS as $field) {
+            if ($this->row[$field] === null) {
+                throw new \InvalidArgumentException($field);
+            }
+        }
+        takesInt($this->row['age']);
+        return $this->row['name'];
+    }
+
+    public static function staticProperty(): string
+    {
+        foreach ([-1, 1] as $key) {
+            if (self::$signed[$key] === null) {
+                throw new \InvalidArgumentException((string) $key);
+            }
+        }
+        takesInt(self::$signed[1]);
+        return self::$signed[-1];
+    }
+}
+
+/**
+ * @param array{x: array{name: string|null, age: int|null}} $row
+ */
+function nested(array $row): string
+{
+    foreach (['name', 'age'] as $field) {
+        if ($row['x'][$field] === null) {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    takesInt($row['x']['age']);
+    return $row['x']['name'];
+}
+
+// An offset whose documented type the test leaves nothing of holds what the
+// test leaves of the union: the value that got past the test is not one its
+// docblock describes. PHPStan reads it as mixed.
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function noneLeft(array $row): void
+{
+    foreach (['name', 'age'] as $field) {
+        if (!\is_string($row[$field])) {
+            throw new \InvalidArgumentException($field);
+        }
+    }
+    takesString($row['name']);
+    takesString($row['age']);
+    takesInt($row['age']); // want P2103 "expects int, string given"
+}
+
+// Each offset the key may name is taken as tested, where PHPStan narrows the
+// expression alone: a parameter or a ternary names one key, a read in the
+// loop's body comes before the later keys are tested, and a `break` leaves
+// them untested.
+/**
+ * @param array{name: string|null, age: int|null} $row
+ * @param 'name'|'age' $field
+ */
+function parameterKey(array $row, string $field): string
+{
+    if ($row[$field] === null) {
+        throw new \InvalidArgumentException($field);
+    }
+    takesInt($row['age']);
+    return $row['name'];
+}
+
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function ternaryKey(array $row, bool $byName): string
+{
+    $field = $byName ? 'name' : 'age';
+    if ($row[$field] === null) {
+        throw new \InvalidArgumentException($field);
+    }
+    takesInt($row['age']);
+    return $row['name'];
+}
+
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function inTheBody(array $row): void
+{
+    foreach (['name', 'age'] as $field) {
+        if ($row[$field] === null) {
+            continue;
+        }
+        takesString($row['name']);
+        takesInt($row['age']);
+    }
+}
+
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function broken(array $row): int
+{
+    foreach (['name', 'age'] as $field) {
+        if ($row[$field] === null) {
+            throw new \InvalidArgumentException($field);
+        }
+        if ($field === 'name') {
+            break;
+        }
+    }
+    return $row['age'];
+}
+
+// Where the test's result for the union is mixed, or mentions a type
+// parameter, it took nothing from it (no null from mixed): each offset the
+// key may name gets that result, as an offset met with it would keep its
+// null. And where the meet is one value, null here, a later identity test
+// of the offset would make PHP's type of it that value and decide the
+// truthiness test after it: the offset gets the test's result too.
+enum Kind: string
+{
+    case User = 'user';
+    case Admin = 'admin';
+}
+
+/**
+ * @param array{kind: Kind|null, payload: mixed} $message
+ */
+function mixedBeside(array $message): string
+{
+    foreach (['kind', 'payload'] as $key) {
+        if ($message[$key] === null) {
+            throw new \InvalidArgumentException($key);
+        }
+    }
+    return match ($message['kind']) {
+        Kind::User => 'u',
+        Kind::Admin => 'a',
+    };
+}
+
+/**
+ * @param array{name: string|null, age: int|null} $row
+ */
+function oneValueLeft(array $row): string
+{
+    foreach (['name', 'age'] as $field) {
+        if (\is_int($row[$field])) {
+            continue;
+        }
+        $seen = $row['age'] === null ? 'n' : 'v';
+        return $seen . ($row['age'] ? 't' : 'f');
+    }
+    return 'x';
+}

@@ -214,6 +214,17 @@ func TestPHPStanParity(t *testing.T) {
 		// 513).
 		"int-range-arithmetic.phn": {"greater.alwaysFalse": {410, 413, 417}, "smallerOrEqual.alwaysTrue": {411},
 			"identical.alwaysFalse": {506, 507, 513}, "notIdentical.alwaysTrue": {508, 512}},
+		// A test of $row[$field], $field one of a few literal keys: the
+		// checker takes each offset the key may name as tested, narrowed
+		// by what the test leaves of its own type, where PHPStan narrows
+		// the expression alone and runs a foreach over the literals once
+		// per key. PHPStan reports an offset untested where the key is a
+		// parameter (209, 210) or a ternary (222, 223), in the loop's body
+		// before the later keys are tested (235, 236) and past a break that
+		// leaves them untested (253); and mixed past a test that leaves
+		// nothing of an offset's documented type (191, 192), where the
+		// checker has what the test leaves.
+		"offset-tested-keys.phn": {"argument.type": {191, 192, 209, 222, 235, 236}, "return.type": {210, 223, 253}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
