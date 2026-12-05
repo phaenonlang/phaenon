@@ -267,6 +267,9 @@ type Checker struct {
 	// refusedStatic holds the static references in constant expressions
 	// reported before the file is typed (lateStatic).
 	refusedStatic map[ast.Expr]bool
+	// writes are the properties each method of the project writes, read
+	// per class it runs for (methodwrites.go).
+	writes *methodWrites
 }
 
 // New creates a checker for the program.
@@ -909,13 +912,13 @@ func (c *Checker) checkUses(f *program.File, uses []*ast.Use, toks []token.Token
 
 // fnCtx is the context of one function-like body.
 type fnCtx struct {
-	// certainOperands says the last binary comparison's operands have the
-	// PHP types they were inferred with (no docblock refinement), so an
-	// outcome the ranges decide is reportable.
-	certainOperands bool
-	c               *Checker
-	file            *program.File
-	class           *program.Class
+	// compareNatives are the types PHP guarantees of the last binary
+	// comparison's operands (nativeOr): an outcome their ranges decide is
+	// reportable, as PHPStan decides it by the native types.
+	compareNatives [2]types.Type
+	c              *Checker
+	file           *program.File
+	class          *program.Class
 	// bindThis, when set, is the object the next closure literal is
 	// called with (`(fn () => $this->x)->call($o)`): child gives that
 	// closure $this and its class's scope, then clears it.
@@ -924,8 +927,12 @@ type fnCtx struct {
 	// checked that its body names exactly once, in a read
 	// (untouched.go); arith holds the two sides of the arithmetic
 	// being typed. Both serve the proof an extra check needs (extra.go).
-	untouched    untouched
-	arith        arithOperands
+	untouched untouched
+	arith     arithOperands
+	// arithNatives is what PHP guarantees of each arithmetic expression
+	// over integers typed last, where it differs from the type inferred
+	// (intrange.go): phpType reads it.
+	arithNatives map[ast.Expr]arithNative
 	static       bool // no $this
 	inConst      bool // checking a constant expression: an attribute argument, a constant, a default
 	constClosure bool // a closure inside a constant expression: static, capturing nothing (P2531)
@@ -973,6 +980,26 @@ type fnCtx struct {
 	// loopCond is set while a loop condition is evaluated: `while (true)`
 	// is idiomatic there and not an always-true finding.
 	loopCond bool
+	// flowNatives is what PHP guarantees of each expression that carries
+	// other values on, a ternary, a match, an array literal, a closure's
+	// call, typed last, where it differs from the type inferred
+	// (flow.go): phpType reads it. callNatives is what PHP guarantees a
+	// closure or an arrow function returns, by the literal.
+	flowNatives map[ast.Expr]types.Type
+	callNatives map[ast.Expr]types.Type
+	// stubArgs is the type each argument of the call of one of PHP's own
+	// functions checked last was given, by the argument: what keptType
+	// reads (keeps.go), so that a chain of such calls types each argument
+	// once and not again at each call around it.
+	stubArgs map[ast.Expr]types.Type
+	// lastCond is set while the last condition of an if/elseif chain is
+	// read, the last elseif with no else or one that only throws: 1, or -1
+	// under a `!`, while the expression read is the whole condition, 0
+	// inside it or anywhere else. Its always-true outcome is not reported,
+	// as PHPStan does not report it (LastConditionVisitor,
+	// reportAlwaysTrueInLastCondition off): the chain's last test is the
+	// one a reader writes out for the case left.
+	lastCond int
 	// testedNames are the names an `is` or `as` being checked tests its
 	// operand against, where a bare `list` is list<mixed> (testType).
 	testedNames map[*ast.NamedType]bool
@@ -980,8 +1007,10 @@ type fnCtx struct {
 	// and function; any other parameter met in a callee's signature is
 	// foreign and gets inferred at the call (as PHPStan does).
 	inScope map[string]bool
-	// returnTypes collects inferred return types of closures without a declaration.
-	returnTypes []types.Type
+	// returnTypes collects inferred return types of closures without a declaration;
+	// returnNatives what PHP guarantees of each value returned (flow.go).
+	returnTypes   []types.Type
+	returnNatives []types.Type
 	// yieldKeys and yieldValues collect what a generator closure yields:
 	// its Generator<K, V, mixed, R> is inferred from them, as its return
 	// type is from its returns.
@@ -996,6 +1025,12 @@ type fnCtx struct {
 	// the closure returns or ends: what array_walk() writes back with it
 	// (phpwrites.go).
 	refExits map[*ast.Closure]types.Type
+	// decided counts the tests reported as always true or always false,
+	// so that cond can mark the branch such a test leaves unreachable.
+	decided int
+	// refExitsPHP is refExits as PHP types the parameter at the exits,
+	// its native type where a docblock refines it (walkedArrayPHP).
+	refExitsPHP map[*ast.Closure]types.Type
 	// neverEnvs collects, while trackNever is set, the state at every
 	// statement of type never in a closure whose first parameter is taken
 	// by reference: an exit PHPStan gathers for array_walk() as a return.
@@ -1099,6 +1134,9 @@ type fnCtx struct {
 	// reference are noted in byValue, for the fold of the pipe (pipeFolds).
 	pipeLeft int
 	byValue  map[*ast.Arg]bool
+	// roots caches, per property a method called may write, what
+	// takeCertainty reads of it (methodwrites.go).
+	roots map[string]*rootInfo
 }
 
 func (c *Checker) newCtx(f *program.File, scope *program.Scope, class *program.Class, static bool) *fnCtx {
@@ -1139,7 +1177,50 @@ func selfArgs(c *program.Class) []types.Type {
 }
 
 func (x *fnCtx) report(span ast.Span, code Code, format string, args ...any) {
+	switch code {
+	case P2305, P2306, P2402:
+		x.decided++ // a test always true or always false (cond)
+	}
 	x.c.report(span, code, format, args...)
+}
+
+// silencedNever reports a value e, of type t, that cannot be, in a branch
+// a test reported as always true or always false made so of e
+// (state.silenced): the test is the finding there (one mistake, one
+// finding), and PHPStan reports nothing of what such a branch does with
+// the value. A value that is never where no test said so, which the
+// checker's own reading may have made so, draws its findings.
+func (x *fnCtx) silencedNever(e ast.Expr, t types.Type, env *state) bool {
+	return isNeverType(t) && x.silencedAt(e, env)
+}
+
+// silencedAt reports e a variable or a path silenced in env.
+func (x *fnCtx) silencedAt(e ast.Expr, env *state) bool {
+	if len(env.silenced) == 0 || e == nil {
+		return false
+	}
+	key, ok := x.pathKey(unparen(e))
+	return ok && env.silenced[key]
+}
+
+// decidedAt reports a finding of a test always true or always false
+// (P2305, P2306, P2402) at span of the current file, which the check
+// keeps.
+func (c *Checker) decidedAt(span ast.Span) bool {
+	line, col := c.file.Position(span.Start)
+	end := span.End
+	if end > span.Start {
+		end--
+	}
+	endLine, endCol := c.file.Position(end)
+	for i := len(c.diags) - 1; i >= 0; i-- {
+		d := &c.diags[i]
+		if d.Line == line && d.Col == col && d.EndLine == endLine && d.EndCol == endCol+1 && d.File == c.file.Path &&
+			(d.Code == P2305.ID || d.Code == P2306.ID || d.Code == P2402.ID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (x *fnCtx) p() *program.Program { return x.c.p }
@@ -1181,6 +1262,12 @@ func (x *fnCtx) resolveClassName(n *ast.Name, span ast.Span) (string, bool) {
 	case "parent":
 		if x.class == nil {
 			x.reportRefused(x.scopeKnown(), span, P2012, "parent used outside a class")
+			return "", false
+		}
+		if x.inTraitBody() {
+			if parents := x.traitParents(span); len(parents) > 0 {
+				return parents[0].Name, true
+			}
 			return "", false
 		}
 		x.reportRefused(x.scopeKnown(), span, P2011, "class %s has no parent", x.class.Name)
@@ -1442,9 +1529,9 @@ func (c *Checker) constType(k *program.Constant) types.Type {
 // as PHPStan writes one: `(int|float)`.
 func (x *fnCtx) typeName(t types.Type) string {
 	if types.IsBenevolent(t) {
-		return "(" + types.Print(t) + ")"
+		return "(" + types.Describe(t) + ")"
 	}
-	return types.Print(t)
+	return types.Describe(t)
 }
 
 // declaredReturn returns the return type to check against, nil when none.

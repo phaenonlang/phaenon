@@ -1,0 +1,391 @@
+namespace PhpFunctionsKeepRefinements;
+
+// PHP's own string, length, count and random functions keep what their
+// argument's type says where PHPStan's return type extensions keep it and
+// PHP bears it out: strtolower() of a lowercase or any string is a
+// lowercase-string, strlen() of a non-empty one int<1, max>,
+// random_int(1, 6) int<1, 6>. A result is non-empty only where it is
+// never '0': the lattice reads a declared non-falsy-string as a
+// non-empty-string and would take strtolower('0') there, so that
+// strtolower() of a non-empty-string is a lowercase-string and no more
+// until non-falsy-string is a type of its own. Where PHP may return less,
+// nothing is kept: trim(' ') is empty, and so are substr('a', -1, 0) and
+// str_replace(['a', 'b'], ['x'], 'b'), which PHPStan calls non-empty. An
+// mb_ function converts a literal where the call names UTF-8 and keeps
+// nothing else: mbstring's default encoding and its substitute character
+// are whatever the program sets. What PHP guarantees of the result is the
+// function's declared type all the same, the range of its function map
+// where the overlay documents one: a comparison or a test of the call
+// decides nothing that type does not, wherever the argument got its
+// refinement, as PHPStan decides them with treatPhpDocTypesAsCertain off.
+// Plain PHP, so that PHPStan reads this file as written.
+
+/**
+ * @return array{'hello', 'WORLD'}
+ */
+function lowered(): array
+{
+    return [mb_strtolower('HELLO', 'UTF-8'), mb_strtoupper('world', 'utf8')];
+}
+
+/**
+ * @param lowercase-string $l
+ * @return list<lowercase-string>
+ */
+function lowerKept(string $s, string $l): array
+{
+    return [strtolower($s), trim($l), rtrim($l, '/'), lcfirst($l), substr($l, 2), strrev($l), str_repeat($l, 3), str_pad($l, 10)];
+}
+
+/**
+ * Non-empty where the result is never '0': two bytes at least, a byte
+ * other than '0' written in, a character that is no '0'.
+ *
+ * @param non-empty-string $s
+ * @return list<non-empty-string>
+ */
+function nonEmptyKept(string $s, int $i): array
+{
+    return [
+        str_repeat($s, 2),
+        str_pad('', 5),
+        str_pad($s, 2),
+        sprintf('%2s', $s),
+        sprintf('id-%s', $s),
+        substr_replace($s, 'x', 0, 1),
+        base64_encode($s),
+        bin2hex($s),
+        escapeshellarg($s),
+        date('Y-m-d'),
+        chr(65),
+        json_encode([$i], JSON_THROW_ON_ERROR),
+    ];
+}
+
+/**
+ * @param positive-int $p
+ * @return list<numeric-string>
+ */
+function numbers(int $p): array
+{
+    return [strval($p), sprintf('%d', $p)];
+}
+
+/**
+ * @param non-empty-string $s
+ * @return int<1, max>
+ */
+function length(string $s): int
+{
+    return strlen($s) + mb_strlen($s, 'UTF-8') - 1;
+}
+
+/**
+ * @return array{3, 5}
+ */
+function literals(): array
+{
+    return [strlen('abc'), mb_strlen('héllo', 'utf8')];
+}
+
+/**
+ * @param non-empty-list<string> $xs
+ * @param array{a: int, b?: int} $shape
+ * @return list<int<1, max>>
+ */
+function counted(array $xs, array $shape): array
+{
+    return [count($xs), sizeof($xs), count($shape), count($xs, COUNT_RECURSIVE)];
+}
+
+/**
+ * @return list<int<1, 6>>
+ */
+function dice(): array
+{
+    return [random_int(1, 6), mt_rand(1, 6), rand(6, 1)];
+}
+
+/**
+ * @param non-empty-list<positive-int> $xs
+ * @param list<string> $names
+ * @return array{int<1, max>, int<0, max>|null, int<0, max>}
+ */
+function sums(array $xs, array $names): array
+{
+    return [array_sum($xs), array_key_first($names), mt_rand()];
+}
+
+/**
+ * @param non-empty-list<non-empty-string> $parts
+ * @param list<lowercase-string> $words
+ * @param positive-int $n
+ * @return array{non-empty-string, lowercase-string, numeric-string, non-empty-lowercase-string}
+ */
+function joined(array $parts, array $words, int $n): array
+{
+    return [implode(',', $parts), implode('-', $words), sprintf('%d', $n), sprintf('id-%s', $words[0] ?? 'x')];
+}
+
+/**
+ * @return array{non-empty-string, non-empty-string, non-empty-lowercase-string, non-empty-lowercase-string, non-empty-string}
+ */
+function digests(string $s): array
+{
+    return [uniqid(), chr(65), md5($s), hash('sha256', $s), json_encode($s, JSON_THROW_ON_ERROR)];
+}
+
+// Not kept where PHP may return less.
+
+/**
+ * @param non-empty-string $s
+ * @return non-empty-string
+ */
+function trimmed(string $s): string
+{
+    return trim($s); // want P2202 "should return non-empty-string but returns string"
+}
+
+/**
+ * @param non-empty-string $s
+ * @return non-empty-string
+ */
+function fromOffset(string $s): string
+{
+    return substr($s, 1); // want P2202 "should return non-empty-string but returns string"
+}
+
+/**
+ * @param non-empty-string $s
+ * @return non-empty-string
+ */
+function lastBytes(string $s, int $length): string
+{
+    return substr($s, -1, $length); // want P2202 "should return non-empty-string but returns string"
+}
+
+/**
+ * @param non-empty-string $s
+ * @return non-empty-string
+ */
+function shortReplacements(string $s): string
+{
+    return str_replace(['a', 'b'], ['x'], $s); // want P2202 "should return non-empty-string but returns string"
+}
+
+/**
+ * @param non-empty-list<string> $parts
+ * @return non-empty-string
+ */
+function separated(array $parts): string
+{
+    return implode(',', $parts); // want P2202 "should return non-empty-string but returns string"
+}
+
+/**
+ * @param non-empty-string $s
+ * @return list<non-empty-string>
+ */
+function notKept(string $s, int $n): array
+{
+    return [str_repeat($s, $n), str_replace('a', '', $s), htmlspecialchars($s, ENT_QUOTES), htmlspecialchars($s, ENT_IGNORE | ENT_SUBSTITUTE), escapeshellcmd($s)]; // want P2202 "returns list{string, string, string, string, string}"
+}
+
+/**
+ * @param non-empty-string $s
+ * @return list<non-empty-string>
+ */
+function defaultEncoding(string $s): array
+{
+    return [mb_strtolower($s), mb_strtoupper($s, 'SJIS'), mb_substr($s, -1), mb_convert_case($s, MB_CASE_LOWER, null), mb_strtolower($s, 'UTF-8'), mb_substr($s, -1, null, 'UTF-8')]; // want P2202 "returns list{string, string, string, string, string, string}"
+}
+
+/**
+ * The x pads, and an empty string fills no width: sprintf("%'xs", '') is
+ * empty.
+ *
+ * @return non-empty-string
+ */
+function padCharacter(string $s): string
+{
+    return sprintf("%'xs", $s); // want P2202 "should return non-empty-string but returns string"
+}
+
+/**
+ * @param lowercase-string $l
+ * @return list<lowercase-string>
+ */
+function upperNotKept(string $l): array
+{
+    return [strtoupper($l), ucfirst($l), str_replace('a', 'B', $l)]; // want P2202 "returns list{string, string, string}"
+}
+
+/**
+ * @param list<string> $xs
+ * @return int<1, max>
+ */
+function mayBeEmpty(array $xs): int
+{
+    return count($xs); // want P2202 "should return int<1, max> but returns int<0, max>"
+}
+
+// What PHP guarantees decides the tests: the declared string of
+// strtolower() and the int<0, max> of strlen() and mb_strlen().
+
+/**
+ * @param non-empty-string $s
+ */
+function documented(string $s): void
+{
+    if (strtolower($s) === '') {
+        echo 'a';
+    }
+    if (!strtolower($s)) {
+        echo 'b';
+    }
+    $l = strtolower($s);
+    if ($l === '') {
+        echo 'c';
+    }
+    if (strlen($s) < 1) {
+        echo 'd';
+    }
+    $n = mb_strlen($s);
+    if ($n === 0) {
+        echo 'e';
+    }
+    if (count([1, 2]) === 2) {
+        echo 'f';
+    }
+    if (strlen('abc') === 3) {
+        echo 'g';
+    }
+    if (random_int(1, 6) > 6) {
+        echo 'h';
+    }
+}
+
+function tested(string $s): void
+{
+    if ($s === '') {
+        return;
+    }
+    if (strlen($s) > 0) {
+        echo 'a';
+    }
+    if (mb_strlen($s) < 1) {
+        echo 'b';
+    }
+    if (strtolower($s) === '') {
+        echo 'c';
+    }
+    if (mb_strlen($s) < 0) { echo 'd'; } // want P2402 "comparison between int<0, max> and 0 is always false", P2401
+    if (mb_strlen('', 'UTF-8') < 0) { echo 'e'; } // want P2402 "comparison between 0 and 0 is always false", P2401
+}
+
+function takesInt(int $i): void
+{
+}
+
+/**
+ * A lowercase-string is one strtolower() leaves as it is, which changes A
+ * to Z alone: 'Énergie' is one, and the branch holds it.
+ */
+function lowercaseLiteral(string $s): bool
+{
+    $l = strtolower($s);
+    if ($l === 'Énergie') {
+        takesInt($l); // want P2103 "expects int, 'Énergie' given"
+    }
+    return $l === 'énergie';
+}
+
+// Not kept where PHP may give '0': a non-falsy-string, which the checker
+// reads as a non-empty-string, refuses what PHP may give as '0', as
+// PHPStan does. strtolower('0'), sprintf('%d', 0), strval(0),
+// substr('10', -1) and urldecode('%30') are '0', and sprintf('%2c', 48) is
+// '0' too: %c takes no width.
+
+/**
+ * @param non-empty-string $s
+ * @return non-falsy-string
+ */
+function zeroLower(string $s): string
+{
+    return strtolower($s); // want P2202 "should return non-empty-string but returns lowercase-string"
+}
+
+/**
+ * @param non-empty-string $s
+ * @return list<non-falsy-string>
+ */
+function zeros(string $s, int $i): array
+{
+    return [sprintf('%d', $i), strval($i), substr($s, -1), urldecode($s), (string) ucfirst($s)]; // want P2202 "should return list<non-empty-string>"
+}
+
+/** @return list<non-falsy-string> */
+function zeroCharacter(int $i): array
+{
+    return [sprintf('%2c', $i)]; // want P2202 "should return list<non-empty-string>"
+}
+
+// json_encode('0', JSON_NUMERIC_CHECK) is '0', and so are chr(-208) and
+// chr(304): non-empty only under flags written out from those held to
+// php, and of a range written out that holds no value 48 modulo 256.
+
+/**
+ * @param int<min, 0> $low
+ * @param int<-1, max> $wide
+ * @return list<non-falsy-string>
+ */
+function zeroFlags(string $s, int $flags, int $low, int $wide): array
+{
+    return [json_encode($s, JSON_NUMERIC_CHECK | JSON_THROW_ON_ERROR), json_encode($s, $flags | JSON_THROW_ON_ERROR), chr($low), chr($wide)]; // want P2202 "should return list<non-empty-string> but returns list{string, string, string, string}"
+}
+
+/**
+ * @param int<0, 47> $digitless
+ * @return list<non-empty-string>
+ */
+function flagsKept(string $s, int $digitless): array
+{
+    return [json_encode($s, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), json_encode([$s], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR, 8), chr($digitless)];
+}
+
+/**
+ * @template T
+ */
+final class Box
+{
+    /**
+     * @param T $v
+     */
+    public function __construct(public mixed $v)
+    {
+    }
+}
+
+/**
+ * @param Box<string> $b
+ */
+function takesStringBox(Box $b): void
+{
+}
+
+// A type argument inferred of a call is what PHPStan infers of it: the
+// literals it prints of values it knows one by one, generalised to string,
+// and no more than PHPStan gives where it gives less.
+
+/**
+ * @param int<1, 3> $i
+ */
+function boxes(string $s, int $i): void
+{
+    takesStringBox(new Box(sprintf('%d', 5)));
+    takesStringBox(new Box(sprintf('%d', $i)));
+    takesStringBox(new Box(strval($i)));
+    takesStringBox(new Box(sprintf('%5s', $s)));
+    takesStringBox(new Box(sprintf('x%s', 'y')));
+    takesStringBox(new Box(strtolower($s))); // want P2103 "Box<lowercase-string> given"
+}

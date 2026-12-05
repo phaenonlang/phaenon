@@ -219,6 +219,11 @@ type Param struct {
 	// Sensitive marks a parameter declared #[\SensitiveParameter], whose
 	// argument a stack trace shows as a SensitiveParameterValue.
 	Sensitive bool
+	// PreferRef marks a parameter of PHP's own that its stub tags
+	// `@prefer-ref`: PHP passes a variable to it by reference and any
+	// other argument by value, without a notice (array_multisort()'s
+	// arrays and the sort flags between them, extract()'s array).
+	PreferRef bool
 }
 
 // TagSource is the parameter of a method whose docblock documents a tag
@@ -598,37 +603,4 @@ func isUnknownValue(e ast.Expr) bool {
 		return false
 	}
 	return len(n.Parts) == 1 && n.Parts[0] == "UNKNOWN"
-}
-
-// StringValue returns the value of a constant string literal (quotes
-// removed, escapes of single-quoted strings processed; double-quoted
-// strings get the common escapes).
-func StringValue(lit *ast.StringLit) string {
-	raw := lit.Raw
-	if len(raw) >= 2 && (raw[0] == '\'' || raw[0] == '"') {
-		q := raw[0]
-		body := raw[1 : len(raw)-1]
-		if q == '\'' {
-			return strings.NewReplacer(`\\`, `\`, `\'`, `'`).Replace(body)
-		}
-		return strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, "\n", `\t`, "\t", `\r`, "\r", `\$`, "$").Replace(body)
-	}
-	if len(raw) >= 3 && (raw[0] == 'b' || raw[0] == 'B') {
-		return StringValue(&ast.StringLit{Raw: raw[1:]})
-	}
-	// heredoc / nowdoc: strip the first line and the closing label line.
-	if strings.HasPrefix(raw, "<<<") {
-		nl := strings.IndexByte(raw, '\n')
-		if nl < 0 {
-			return ""
-		}
-		body := raw[nl+1:]
-		if last := strings.LastIndexByte(body, '\n'); last >= 0 {
-			body = body[:last]
-		} else {
-			body = ""
-		}
-		return body
-	}
-	return raw
 }

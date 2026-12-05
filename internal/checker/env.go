@@ -14,10 +14,20 @@ import (
 	"github.com/phaenonlang/phaenon/internal/types"
 )
 
-// varInfo is what the flow analysis knows about one variable.
+// varInfo is what the flow analysis knows about one variable. It is kept
+// to 128 bytes, the largest value a map of strings holds in place: every
+// clone and join of a state copies one per variable, and past that size
+// each copy is an allocation, which made nine nested loops a seventh
+// slower. The two bools sit together for it.
 type varInfo struct {
 	t     types.Type
 	maybe bool // might not be defined on some path
+	// guaranteed says PHP itself guarantees what the variable holds: a
+	// parameter as PHP declares it (native), or a value assigned from
+	// literals, constants of a fixed value and other such variables. Any
+	// other write takes it away, and so does a meet with a way that lacks
+	// it. A loop's entry is decided on such variables alone (entersOnce).
+	guaranteed bool
 	// native is the PHP-declared type behind t when a docblock or a generic
 	// refined it, nil when t is certain. Impossibility diagnostics (an
 	// instanceof that is always true, a === that is always false) need both
@@ -29,18 +39,87 @@ type varInfo struct {
 	// PHPStan's conditional expressions do. Dropped when the variable or
 	// one the condition narrowed is assigned again.
 	conds []condHolder
-	// guaranteed says PHP itself guarantees what the variable holds: a
-	// parameter as PHP declares it (native), or a value assigned from
-	// literals, constants of a fixed value and other such variables. Any
-	// other write takes it away, and so does a meet with a way that lacks
-	// it. A loop's entry is decided on such variables alone (entersOnce).
-	guaranteed bool
 	// rewritten is the write that made a value of a type parameter bounded
 	// by an array the array written (assignIndex): the variable holds no
 	// value of the parameter's type since, and a finding where that type
 	// is expected says where it stopped being one. An assignment of the
 	// whole variable forgets it, as it forgets the rest.
 	rewritten *paramWrite
+	// callNative is what PHP guarantees a call of the closure the variable
+	// holds returns, where it differs from the closure's return type
+	// (flow.go): the closure literal assigned it gave it, any other write
+	// takes it away.
+	callNative types.Type
+	// found is the type the variable had right after a test of its
+	// truthiness: while it still has that type, the value is the one the
+	// test found truthy or falsy, and the same test again is decided by
+	// that type, as PHPStan decides it by a native type the first test
+	// narrowed, mixed~falsy too. A narrowing carries it, a meet of ways
+	// that all hold it keeps it (join), any write takes it away.
+	// foundTruth is what the test found: 1 truthy, -1 falsy.
+	found      types.Type
+	foundTruth int
+	// held is what PHP guarantees of the value an inline @var's variable
+	// was assigned, `array` of `load(): array`, where PHP's type of it
+	// (native) is the mixed PHPStan gives it: settype() to the type the
+	// value already has leaves it as it was (settypeKeeps). A narrowing
+	// carries it, a meet keeps it where both ways hold one, any write takes
+	// it away.
+	held types.Type
+}
+
+// verdictOf is what a test of truthiness found of a variable that still
+// holds the value it found (varInfo.found): 1 truthy, -1 falsy, 0 none.
+func verdictOf(v varInfo) int {
+	if v.found != nil && types.Equal(v.found, v.t) {
+		return v.foundTruth
+	}
+	return 0
+}
+
+// wayVerdict is what a variable's value is on one way into a join: what a
+// test found of it (verdictOf), else what PHP's type of it decides, its
+// PHP type or the checker's where that is certain (truthOf). A type
+// parameter's value is decided by no PHP type.
+func wayVerdict(v varInfo) int {
+	if truth := verdictOf(v); truth != 0 {
+		return truth
+	}
+	php := v.native
+	if php == nil {
+		php = v.t
+	}
+	if mentionsParam(php) {
+		return 0
+	}
+	return truthOf(php)
+}
+
+// pathVerdict is what a test of truthiness found of the path key on this
+// way (foundPathKey), where the path still holds the value it found.
+func pathVerdict(e *state, key string) int {
+	t, ok := e.paths[key]
+	if !ok {
+		return 0
+	}
+	for _, truth := range []int{1, -1} {
+		if found, ok := e.paths[foundPathKey(key, truth)]; ok && types.Equal(found, t) {
+			return truth
+		}
+	}
+	return 0
+}
+
+// pathWayVerdict is wayVerdict of a path: what a test found of it, else
+// what the PHP type a test or a write gave it decides.
+func pathWayVerdict(e *state, key string) int {
+	if truth := pathVerdict(e, key); truth != 0 {
+		return truth
+	}
+	if php, ok := e.paths[nativePathKey(key)]; ok && !mentionsParam(php) {
+		return truthOf(php)
+	}
+	return 0
 }
 
 // paramWrite is a write into a value of a type parameter: the parameter,
@@ -224,6 +303,7 @@ func (e *state) applyHolder(h condHolder, p *program.Program) {
 		cur.t = r
 		cur.native = narrowNative(cur.native, r, p)
 		e.vars[k] = cur
+		e.dropProvedUnder("$"+k, r, p)
 	}
 	for k, nt := range h.offsets {
 		if cur, ok := e.paths[k]; ok {
@@ -260,8 +340,8 @@ func (e *state) written(name string) {
 }
 
 func (e *state) writtenOne(name string) {
-	if info, ok := e.vars[name]; ok && info.conds != nil {
-		info.conds = nil
+	if info, ok := e.vars[name]; ok && (info.conds != nil || info.found != nil || info.held != nil) {
+		info.conds, info.found, info.held = nil, nil, nil
 		e.vars[name] = info
 	}
 	e.dropConds(name)
@@ -269,7 +349,9 @@ func (e *state) writtenOne(name string) {
 
 // reordered is written for an array whose int keys were renumbered and
 // whose string keys kept their values (array_multisort()): what the
-// conditions say of its string offsets stands.
+// conditions say of its string offsets stands, and so does what a test of
+// truthiness found of it, the array holding the values it held, as
+// PHPStan keeps the type of an argument its map says the function reads.
 func (e *state) reordered(name string) {
 	e.reorderedOne(name)
 	for o := range e.refs[name] {
@@ -362,6 +444,12 @@ type state struct {
 	vars  map[string]varInfo
 	paths map[string]types.Type // "$this->x", "$a['k']" → narrowed type
 	dead  bool
+	// silenced holds the variables ("$item") and paths a test reported as
+	// always true or always false narrowed to never in this branch, which
+	// cannot run: there such a value draws no second finding
+	// (silencedNever). The set is shared between clones and never changed
+	// in place.
+	silenced map[string]bool
 	// inits are the properties of $this the body has certainly assigned on
 	// the way here (readonly.go): unlike a path, nothing a call does takes
 	// one away, and a meet keeps those assigned on every way in.
@@ -375,6 +463,12 @@ type state struct {
 	// it the link outlives an unset() of either and a new reference, which
 	// in PHP would break it; a meet keeps what every way in has.
 	refs map[string]map[string]bool
+	// proved are the paths that stand for an offset a test of count()
+	// proved there, `$list[$i]` (countedOffset): what the path holds is
+	// the list's value type as the test found it, which a narrowing of the
+	// list does not reach, so a narrowing of the list forgets the offset
+	// (dropProvedUnder). Any other setting of the path takes the mark away.
+	proved map[string]bool
 }
 
 func newEnv() *state {
@@ -382,7 +476,7 @@ func newEnv() *state {
 }
 
 func (e *state) clone() *state {
-	n := &state{vars: make(map[string]varInfo, len(e.vars)), paths: make(map[string]types.Type, len(e.paths)), dead: e.dead}
+	n := &state{vars: make(map[string]varInfo, len(e.vars)), paths: make(map[string]types.Type, len(e.paths)), dead: e.dead, silenced: e.silenced}
 	for k, v := range e.vars {
 		n.vars[k] = v
 	}
@@ -406,6 +500,9 @@ func (e *state) clone() *state {
 			n.addRef(k, o)
 		}
 	}
+	for k := range e.proved {
+		n.markProved(k)
+	}
 	return n
 }
 
@@ -420,6 +517,9 @@ func (e *state) set(name string, t types.Type) {
 
 func (e *state) setOne(name string, t types.Type) {
 	e.vars[name] = varInfo{t: t}
+	if !isNeverType(t) {
+		e.unsilence("$" + name) // a value again: a later never is another test's
+	}
 	e.invalidatePrefix("$" + name)
 	e.invalidateMentions(name)
 	e.dropConds(name)
@@ -463,6 +563,8 @@ func (e *state) invalidateMentions(name string) {
 			end := j + len(needle)
 			if j > 0 && strings.ContainsRune("([,", rune(k[j-1])) && end < len(k) && strings.ContainsRune(",)]", rune(k[end])) {
 				delete(e.paths, k)
+				delete(e.proved, k)
+				e.dropKept(k)
 				break
 			}
 			i = end
@@ -519,6 +621,32 @@ func joinNative(a, b varInfo) types.Type {
 	return types.MakeUnion(na, nb)
 }
 
+// joinCallNative is what PHP guarantees a call of the closure a variable
+// holds returns where two ways meet: what either way says, the closure's
+// return type where one way says nothing (varInfo.callNative).
+func joinCallNative(a, b varInfo) types.Type {
+	if a.callNative == nil && b.callNative == nil {
+		return nil
+	}
+	return types.MakeUnion(callReturn(a), callReturn(b))
+}
+
+// callReturn is what PHP guarantees a call of the closure v holds returns.
+func callReturn(v varInfo) types.Type {
+	if v.callNative != nil {
+		return v.callNative
+	}
+	var out []types.Type
+	for _, m := range types.Members(v.t) {
+		if c, ok := m.(types.Callable); ok && c.Return != nil {
+			out = append(out, c.Return)
+		} else {
+			out = append(out, types.TMixed)
+		}
+	}
+	return types.MakeUnion(out...)
+}
+
 // narrowNative narrows the native type along with the refined one; a
 // native type the narrowing leaves nothing of, or equal to the refined
 // type, marks the variable certain.
@@ -539,8 +667,88 @@ func (e *state) unset(name string) {
 	e.dropConds(name)
 }
 
+// setPath gives a path the type of the value it holds now, which forgets
+// what a test kept beside its type (dropKept), whatever wrote the value.
 func (e *state) setPath(key string, t types.Type) {
 	e.paths[key] = t
+	delete(e.proved, key)
+	e.dropKept(key)
+}
+
+// setProvedPath sets the path of an offset a test of count() proved
+// there (state.proved).
+func (e *state) setProvedPath(key string, t types.Type) {
+	e.paths[key] = t
+	e.dropKept(key)
+	e.markProved(key)
+}
+
+func (e *state) markProved(key string) {
+	if e.proved == nil {
+		e.proved = map[string]bool{}
+	}
+	e.proved[key] = true
+}
+
+// dropProvedUnder forgets the offsets proved under the holder prefix,
+// which a narrowing just gave the type holder, where the value type the
+// narrowed list gives an offset of it is not the one the path holds: a
+// narrowing to a non-empty list, a count or is_array() keep it, an
+// assertion that the values are ints does not. An offset of an offset
+// goes.
+func (e *state) dropProvedUnder(prefix string, holder types.Type, p *program.Program) {
+	var value types.Type
+	if allLists(holder) {
+		if _, v, ok := types.IterableKV(holder, p); ok {
+			value = v
+		}
+	}
+	for k := range e.proved {
+		if !pathUnder(k, prefix) {
+			continue
+		}
+		rest := k[len(prefix):]
+		if value != nil && strings.HasPrefix(rest, "[") && strings.Index(rest, "]") == len(rest)-1 && types.Equal(e.paths[k], value) {
+			continue
+		}
+		delete(e.paths, k)
+		delete(e.proved, k)
+		e.dropKept(k)
+	}
+}
+
+// nativePathKey is the key the PHP type of a path is kept under among the
+// narrowed paths, where a test narrowed it or a write gave it one;
+// foundPathKey that of the type the path had right after a test of its
+// truthiness found it truthy (truth 1) or falsy (-1), varInfo.found's
+// counterpart. Each is spelled as a member of the path, and setPath,
+// invalidate and invalidateCalls drop them with the path: what a test
+// kept goes with any change of the path's type, as a variable's does.
+func nativePathKey(key string) string { return key + "->\x00native" }
+
+func foundPathKey(key string, truth int) string {
+	if truth > 0 {
+		return key + "->\x00truthy"
+	}
+	return key + "->\x00falsy"
+}
+
+// keptKey reports a key nativePathKey or foundPathKey spells.
+func keptKey(key string) bool { return strings.Contains(key, "->\x00") }
+
+// dropKept forgets what a test kept of a path beside its type.
+func (e *state) dropKept(key string) {
+	if keptKey(key) {
+		return
+	}
+	delete(e.paths, nativePathKey(key))
+	delete(e.paths, foundPathKey(key, 1))
+	delete(e.paths, foundPathKey(key, -1))
+}
+
+// keepNative gives a path the PHP type a test or a write left it.
+func (e *state) keepNative(key string, native types.Type) {
+	e.paths[nativePathKey(key)] = native
 }
 
 func (e *state) getPath(key string) (types.Type, bool) {
@@ -576,6 +784,8 @@ func (e *state) invalidate(drop func(key string) bool) {
 	for k := range e.paths {
 		if drop(k) {
 			delete(e.paths, k)
+			delete(e.proved, k)
+			e.dropKept(k)
 		}
 	}
 	e.forgetInConds(func(string) bool { return false }, drop)
@@ -608,6 +818,8 @@ func (e *state) invalidateCalls(receiver string) {
 	for k := range e.paths {
 		if strings.HasPrefix(k, receiver+"->") && strings.Contains(k[len(receiver):], "(") {
 			delete(e.paths, k)
+			delete(e.proved, k)
+			e.dropKept(k)
 		}
 	}
 }
@@ -664,6 +876,58 @@ func (e *state) invalidateMembers() {
 	})
 }
 
+// bothSilenced is what two ways into a meet both hold silenced.
+func bothSilenced(a, b map[string]bool) map[string]bool {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var n map[string]bool
+	for k := range a {
+		if b[k] {
+			if n == nil {
+				n = map[string]bool{}
+			}
+			n[k] = true
+		}
+	}
+	return n
+}
+
+// silence adds keys to the silenced values of e.
+func (e *state) silence(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	n := make(map[string]bool, len(e.silenced)+len(keys))
+	for k := range e.silenced {
+		n[k] = true
+	}
+	for _, k := range keys {
+		n[k] = true
+	}
+	e.silenced = n
+}
+
+// unsilence drops what a write of the variable or path key ends: the key
+// and the paths under it.
+func (e *state) unsilence(key string) {
+	var n map[string]bool
+	for k := range e.silenced {
+		if k == key || strings.HasPrefix(k, key) && len(k) > len(key) && strings.ContainsRune("-:[", rune(k[len(key)])) {
+			if n == nil {
+				n = make(map[string]bool, len(e.silenced))
+				for k := range e.silenced {
+					n[k] = true
+				}
+			}
+			delete(n, k)
+		}
+	}
+	if n != nil {
+		e.silenced = n
+	}
+}
+
 // join merges two environments at a control-flow meet.
 func join(a, b *state) *state {
 	if a.dead {
@@ -673,10 +937,30 @@ func join(a, b *state) *state {
 		return a.clone()
 	}
 	n := newEnv()
+	n.silenced = bothSilenced(a.silenced, b.silenced)
 	for k, va := range a.vars {
 		if vb, ok := b.vars[k]; ok {
 			n.vars[k] = varInfo{t: joinTypes(va.t, vb.t), maybe: va.maybe || vb.maybe, native: joinNative(va, vb), conds: joinConds(va.conds, vb.conds),
-				guaranteed: va.guaranteed && vb.guaranteed, rewritten: earlierWrite(va.rewritten, vb.rewritten)}
+				guaranteed: va.guaranteed && vb.guaranteed, rewritten: earlierWrite(va.rewritten, vb.rewritten), callNative: joinCallNative(va, vb)}
+			if va.held != nil && vb.held != nil {
+				info := n.vars[k]
+				info.held = types.MakeUnion(va.held, vb.held)
+				n.vars[k] = info
+			}
+			// What a test found holds where every way in holds it, as
+			// PHPStan's mixed~falsy joined with itself is itself. A way
+			// that wrote the variable holds what PHP's type of the value
+			// written says: `if (!$xs) { $xs = ['a']; }` leaves $xs truthy,
+			// as PHPStan's mixed~falsy joined with array{'a'} is truthy. A
+			// way where PHP's type decides nothing, or the other way,
+			// leaves the test open.
+			if verdictOf(va) == 0 && verdictOf(vb) == 0 {
+				// neither way found anything: the types join as they are
+			} else if truth := wayVerdict(va); truth != 0 && truth == wayVerdict(vb) {
+				info := n.vars[k]
+				info.found, info.foundTruth = info.t, truth
+				n.vars[k] = info
+			}
 		} else {
 			n.vars[k] = varInfo{t: va.t, maybe: true, native: va.native, rewritten: va.rewritten}
 		}
@@ -689,6 +973,24 @@ func join(a, b *state) *state {
 	for k, ta := range a.paths {
 		if tb, ok := b.paths[k]; ok {
 			n.paths[k] = joinTypes(ta, tb)
+			// An offset a test of count() proved on either way stays one:
+			// what the path holds on that way is what the test found.
+			if a.proved[k] || b.proved[k] {
+				n.markProved(k)
+			}
+		}
+	}
+	// A path as a variable: what a test found of it, or what PHP's type
+	// of the value a way wrote says, where every way in says the same.
+	for k := range n.paths {
+		if keptKey(k) {
+			continue
+		}
+		if pathVerdict(a, k) == 0 && pathVerdict(b, k) == 0 {
+			continue
+		}
+		if truth := pathWayVerdict(a, k); truth != 0 && truth == pathWayVerdict(b, k) {
+			n.paths[foundPathKey(k, truth)] = n.paths[k]
 		}
 	}
 	for k := range a.inits {
@@ -750,14 +1052,18 @@ func joinAll(es ...*state) *state {
 // equal reports whether two environments agree on every variable (for the
 // loop fixed point), the conditions remembered with it included: a body
 // that assigns a variable a condition narrowed changes what the condition
-// says at the loop head, though no type changes.
+// says at the loop head, though no type changes. So do PHP's type of it
+// and what a test found of it: a body that writes the variable a value of
+// the type it had takes away what the first test found, and the head is
+// the join of the entry with that end, where the test decides nothing.
 func (e *state) equal(o *state) bool {
 	if e.dead != o.dead || len(e.vars) != len(o.vars) {
 		return false
 	}
 	for k, v := range e.vars {
 		w, ok := o.vars[k]
-		if !ok || v.maybe != w.maybe || !types.Equal(v.t, w.t) || !equalConds(v.conds, w.conds) {
+		if !ok || v.maybe != w.maybe || !types.Equal(v.t, w.t) || !equalConds(v.conds, w.conds) ||
+			!equalOrNil(v.native, w.native) || verdictOf(v) != verdictOf(w) {
 			return false
 		}
 	}
@@ -805,18 +1111,124 @@ func equalOrNil(a, b types.Type) bool {
 
 // widen generalises the variables that changed between prev and e so loop
 // iteration converges: only what moved is widened, and only as far as it
-// moved (PHPStan's MutatingScope::generalizeType).
+// moved (PHPStan's MutatingScope::generalizeType). What PHP guarantees of a
+// variable a docblock refines is generalised alike, as PHPStan generalises
+// the native types beside the others.
 func (e *state) widen(prev *state) {
 	for k, v := range e.vars {
-		if pv, ok := prev.vars[k]; ok && !types.Equal(pv.t, v.t) {
-			e.vars[k] = varInfo{t: generalize(pv.t, v.t, 0), maybe: v.maybe, rewritten: v.rewritten}
+		pv, ok := prev.vars[k]
+		if !ok || types.Equal(pv.t, v.t) && equalOrNil(pv.native, v.native) {
+			continue
 		}
+		w := varInfo{t: generalize(pv.t, v.t, 0), maybe: v.maybe, rewritten: v.rewritten}
+		if types.Equal(pv.t, v.t) {
+			w = v // only PHP's type moved: what a test found of the value stays
+		}
+		if pv.native != nil || v.native != nil {
+			pn, n := pv.native, v.native
+			if pn == nil {
+				pn = pv.t
+			}
+			if n == nil {
+				n = v.t
+			}
+			if w.native = generalize(pn, n, 0); types.Equal(w.native, w.t) {
+				w.native = nil
+			}
+		}
+		e.vars[k] = w
 	}
 	for k, t := range e.paths {
 		if pt, ok := prev.paths[k]; ok && !types.Equal(pt, t) {
+			if keptKey(k) {
+				delete(e.paths, k)
+				continue
+			}
 			e.paths[k] = generalize(pt, t, 0) // `$this->rows[] = …` in a loop grows a path as a variable
+			e.dropKept(k)
 		}
 	}
+}
+
+// generalizeBack generalises the integers of each variable of e, the back
+// edge of a loop's pass, against prev, the previous pass's back edge as it
+// was generalised: a bound that moved past prev's opens, and the integers
+// prev held stay (PHPStan's loop generalises its back edges so, by
+// MutatingScope::generalizeType). It opens what a comparison of the
+// loop's heads cannot see moving, a back edge that moves below the value
+// the loop starts with: `$t = -$t + 1` and `$g = $g % 7 + 1` are int to
+// PHPStan from the second pass. Where both bounds moved PHPStan keeps the
+// new ones, which may be a pass's range, and the checker makes it int;
+// PHPStan's constants and ranges are generalised apart, which the lattice
+// does not tell, so the checker opens a bound where PHPStan may keep the
+// union. Members other than integers are left to widen.
+func (e *state) generalizeBack(prev *state) {
+	for k, v := range e.vars {
+		pv, ok := prev.vars[k]
+		if !ok {
+			continue
+		}
+		t := openMovedInts(pv.t, v.t)
+		var n types.Type
+		if pv.native != nil || v.native != nil {
+			pn, vn := pv.native, v.native
+			if pn == nil {
+				pn = pv.t
+			}
+			if vn == nil {
+				vn = v.t
+			}
+			if n = openMovedInts(pn, vn); types.Equal(n, t) {
+				n = nil
+			}
+		}
+		if types.Equal(t, v.t) && equalOrNil(n, v.native) {
+			continue
+		}
+		v.t, v.native = t, n
+		e.vars[k] = v
+	}
+}
+
+// openMovedInts is next with its integers generalised against prev's
+// (generalizeBack): next itself where either has none.
+func openMovedInts(prev, next types.Type) types.Type {
+	a, b := splitForGeneralize(prev), splitForGeneralize(next)
+	if len(a.ints) == 0 || len(b.ints) == 0 {
+		return next
+	}
+	plo, phi := a.ints[0].Lo, a.ints[0].Hi
+	for _, m := range a.ints[1:] {
+		plo, phi = min(plo, m.Lo), max(phi, m.Hi)
+	}
+	lower, higher := false, false
+	for _, m := range b.ints {
+		lower = lower || m.Lo < plo
+		higher = higher || m.Hi > phi
+	}
+	var ints []types.Type
+	switch {
+	case lower && higher:
+		ints = []types.Type{types.TInt}
+	case lower:
+		ints = []types.Type{types.Int{Lo: math.MinInt64, Hi: phi}}
+	case higher:
+		ints = []types.Type{types.Int{Lo: plo, Hi: math.MaxInt64}}
+	default:
+		for _, m := range a.ints {
+			ints = append(ints, m)
+		}
+		for _, m := range b.ints {
+			ints = append(ints, m)
+		}
+	}
+	rest := types.Map(next, func(m types.Type) types.Type {
+		if _, ok := m.(types.Int); ok {
+			return types.TNever
+		}
+		return m
+	})
+	return types.MakeUnion(append(ints, rest)...)
 }
 
 type generalizeParts struct {
