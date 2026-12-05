@@ -72,11 +72,12 @@ type signature struct {
 	// by-reference parameters that leave their argument as it was
 	// (types.CallableParam.Reads).
 	reads map[*program.Param]bool
-	// through names, after the call is checked, the callee's own type
-	// parameters (by their declared names) that an argument bound through
-	// a callable whose parameters hold another of them already decided
-	// (throughCallable in checkCall): a `new` leaves them as it found them.
-	through map[string]bool
+	// through marks, once the call is checked, one where an argument
+	// bound a type parameter of the callee's own through a callable whose
+	// parameters hold another of them already decided (throughCallable in
+	// checkCall): a `new` leaves the class's type arguments as it found
+	// them.
+	through bool
 	// value marks the signature of a callable value's type (sigOfCallable):
 	// its parameters' types are what the checker knows of the value, which
 	// PHP does not check of it, and a parameter the type gives no name is
@@ -3019,7 +3020,7 @@ func (x *fnCtx) newExpr(e *ast.New, env *state, expected types.Type) types.Type 
 				// its declared bound, as PHPStan reads the class's
 				// (generaliseInferred).
 				args[i] = generaliseInferred(t, tp, tp.Bound, true, x.p())
-				if sig.through[tp.Name] {
+				if sig.through {
 					args[i] = widenType(t) // as before the rule (throughCallable)
 				}
 			} else if want.Name != "" {
@@ -3845,8 +3846,11 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	// with the callable's parameter typed as T itself, generalises it with
 	// T still a type parameter and puts in T's value afterwards, so that
 	// it is a `Box<array{'abc', string}>`. The checker types the closure
-	// with T's value and cannot tell what came of it, so U is not
-	// generalised there, as before the rule (generaliseInferred).
+	// with T's value and cannot tell what came of it, so such a call is
+	// left whole as it was before the rule (generaliseInferred): none of
+	// its type parameters is generalised, and its result is no mix of the
+	// two readings (`Pair<string, 5>` of `applyP('abc', fn($x) => 5)`,
+	// which PHPStan has as a `Pair<string, int>`).
 	throughCallable := map[string]bool{}
 	carriesDecided := func(p *program.Param) bool {
 		found := false
@@ -4141,15 +4145,9 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	// What the arguments decided, before the expected type has its say:
 	// that alone is generalised in the result (generaliseInferred).
 	fromArgs := map[string]types.Type{}
-	for i, tp := range tps[:len(sig.typeParams)] {
-		if throughCallable[tp.Name] {
-			if sig.through == nil {
-				sig.through = map[string]bool{}
-			}
-			sig.through[sig.typeParams[i].Name] = true
-			continue
-		}
-		if v, ok := subst[tp.Name]; ok && inferable[tp.Name] {
+	sig.through = len(throughCallable) > 0
+	for _, tp := range tps[:len(sig.typeParams)] {
+		if v, ok := subst[tp.Name]; ok && inferable[tp.Name] && !sig.through {
 			fromArgs[tp.Name] = v
 		}
 	}

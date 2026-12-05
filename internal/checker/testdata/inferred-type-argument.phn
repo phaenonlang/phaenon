@@ -112,6 +112,27 @@ function ap(callable $f): Box { throw new \LogicException(); }
 function make(callable $f): Box { return new Box($f()); }
 
 /**
+ * @template A
+ * @template B
+ */
+final class Pair {
+    /**
+     * @param A $a
+     * @param B $b
+     */
+    public function __construct(public mixed $a, public mixed $b) {}
+}
+
+/**
+ * @template T
+ * @template U
+ * @param T $v
+ * @param callable(T): U $f
+ * @return Pair<T, U>
+ */
+function applyP(mixed $v, callable $f): Pair { return new Pair($v, $f($v)); }
+
+/**
  * @template T
  * @template U of string
  */
@@ -167,6 +188,10 @@ function takesNat(Box $b): void {}
 function takesSM(SMapper $m): void {}
 /** @param Box<array{f: \Closure(string): int}> $b */
 function takesFnShape(Box $b): void {}
+/** @param Pair<string, 5> $p */
+function takesP5(Pair $p): void {}
+/** @param Pair<string, string> $p */
+function takesPSS(Pair $p): void {}
 
 /**
  * @param Box<'x'> $bx
@@ -224,7 +249,7 @@ function atNew(string $ne, string $s): void
  * @param list<int> $xs
  * @param \Closure('a'): int $f
  */
-function throughCallables(array $xs, \Closure $f): void
+function throughCallables(array $xs, \Closure $f, string $s): void
 {
     // A type parameter decided through a callable whose parameter holds
     // another one already decided is left as it was: PHPStan infers it
@@ -234,6 +259,10 @@ function throughCallables(array $xs, \Closure $f): void
     takesKeyedAbc(apply('abc', fn($x) => ['k' => $x]));
     takes(apply('abc', fn($x) => $x)); // want P2103 "Box<'abc'> given"
     takesSM(new SMapper('abc', fn($x) => $x));
+    // The call is left whole: its other type parameters are not
+    // generalised either, so that the result is no mix of the readings.
+    takesP5(applyP('abc', fn($x) => 5)); // want P2103 "Pair<'abc', 5> given"
+    takesPSS(applyP($s, fn($x) => $x));
     // Where the callable's parameter holds nothing decided, it is
     // generalised as any other, and a type parameter nothing decided
     // inside it is its bound.
