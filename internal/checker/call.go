@@ -172,7 +172,7 @@ func (x *fnCtx) call(e *ast.Call, env *state, expected types.Type) types.Type {
 			return t
 		}
 	}
-	return x.specialReturn(lower, e, ret, env)
+	return x.specialReturn(lower, e, ret, env, fn.File.IsStub())
 }
 
 // ownsParam reports a type parameter of the code being checked: the class's
@@ -700,8 +700,10 @@ func (x *fnCtx) arrayPush(e *ast.Call, env *state) {
 }
 
 // specialReturn refines the return type of a few core functions whose
-// result depends on the arguments in ways a signature cannot express.
-func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *state) types.Type {
+// result depends on the arguments in ways a signature cannot express. own
+// says the function is PHP's own, a stub's: what it keeps of its
+// arguments is keptType's (keeps.go).
+func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *state, own bool) types.Type {
 	args := e.Args
 	if args == nil {
 		return ret
@@ -712,8 +714,41 @@ func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *sta
 		}
 		return types.TMixed
 	}
+	// The arguments of one of PHP's functions as the call was checked with
+	// them (stubArgs): typed again here, each call of a chain would type
+	// the calls inside it once more, twice as often at each level.
+	seen := func(i int) types.Type {
+		if i < len(args.Args) && args.Args[i].Value != nil {
+			if t, ok := x.stubArgs[args.Args[i].Value]; ok {
+				return t
+			}
+		}
+		return argType(i)
+	}
+	if own {
+		if t, ok := x.keptType(name, args, seen, ret); ok && !holdsZero(t) {
+			return t
+		}
+	}
 	switch name {
 	case "json_encode":
+		// JSON text is never empty, but json_encode(0) is '0', as an int,
+		// a float and what an object serializes as may be (zeroPossible),
+		// and json_encode('0', JSON_NUMERIC_CHECK) is '0' too: non-empty
+		// of the values that never give '0', under flags written out from
+		// those held to php (jsonFlagsKept) and a depth written as a
+		// positive number, in a call of PHP's own function with its
+		// arguments in order; any other, a callable among them, returns
+		// what the signature says.
+		if own && plainArgs(args) && len(args.Args) >= 1 && jsonNeverZero(seen(0)) &&
+			(len(args.Args) < 2 || jsonFlagsKept(args.Args[1].Value)) && (len(args.Args) < 3 || positiveIntLit(args.Args[2].Value)) {
+			ret = types.Map(ret, func(m types.Type) types.Type {
+				if _, isString := m.(types.String); isString {
+					return types.String{NonEmpty: true}
+				}
+				return m
+			})
+		}
 		// JSON_THROW_ON_ERROR among the flags makes the false return
 		// impossible (PHPStan's JsonThrowOnErrorDynamicReturnTypeExtension).
 		var flags ast.Expr
@@ -860,9 +895,7 @@ func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *sta
 		}
 		return ret
 	case "implode", "join":
-		return x.implodeType(args, argType, ret)
-	case "str_repeat", "strtolower", "strtoupper", "ucfirst", "trim", "ltrim", "rtrim", "substr":
-		return ret
+		return x.implodeType(args, seen, ret)
 	case "filter_var":
 		// The filter constant says what comes back, the flags whether
 		// failure is false or null (PHPStan's FilterVar extension).
@@ -897,7 +930,7 @@ func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *sta
 		return types.MakeUnion(t, fail)
 	case "array_sum":
 		if len(args.Args) == 1 && !args.Args[0].Unpack {
-			return x.arraySumType(argType(0), ret, e)
+			return x.arraySumType(seen(0), ret, e)
 		}
 	case "abs":
 		if len(args.Args) == 1 && !args.Args[0].Unpack {
@@ -948,6 +981,53 @@ func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *sta
 	return ret
 }
 
+// jsonKeptFlags are the flags under which json_encode() of a string, an
+// array, a bool, null or an int other than 0 was held to php and gave no
+// '0': not JSON_NUMERIC_CHECK, which writes '0' of the string '0', nor
+// JSON_PARTIAL_OUTPUT_ON_ERROR.
+var jsonKeptFlags = map[string]bool{
+	"json_hex_tag": true, "json_hex_amp": true, "json_hex_apos": true, "json_hex_quot": true,
+	"json_force_object": true, "json_pretty_print": true, "json_unescaped_slashes": true,
+	"json_unescaped_unicode": true, "json_preserve_zero_fraction": true,
+	"json_unescaped_line_terminators": true, "json_invalid_utf8_ignore": true,
+	"json_invalid_utf8_substitute": true, "json_throw_on_error": true,
+}
+
+// jsonFlagsKept reports flags written as 0 or as jsonKeptFlags joined by
+// `|`; a variable or any other constant is no such.
+func jsonFlagsKept(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Paren:
+		return jsonFlagsKept(e.Expr)
+	case *ast.Binary:
+		return e.Op == token.Kind('|') && jsonFlagsKept(e.Left) && jsonFlagsKept(e.Right)
+	case *ast.IntLit:
+		return e.Raw == "0"
+	}
+	n, ok := constName(e)
+	return ok && jsonKeptFlags[n]
+}
+
+// positiveIntLit reports an int written in decimal digits, above 0.
+func positiveIntLit(e ast.Expr) bool {
+	lit, ok := e.(*ast.IntLit)
+	if !ok || lit.Raw == "" || strings.Trim(lit.Raw, "0123456789") != "" {
+		return false
+	}
+	return strings.TrimLeft(lit.Raw, "0") != ""
+}
+
+// plainArgs reports arguments given in order, none named, spread or a
+// placeholder.
+func plainArgs(args *ast.ArgList) bool {
+	for _, a := range args.Args {
+		if a.Name != nil || a.Unpack || a.Placeholder != nil || a.Value == nil {
+			return false
+		}
+	}
+	return true
+}
+
 // shapeIsList reports a shape whose keys are 0..n-1 in order, a list
 // whether or not it was written as one.
 func shapeIsList(s types.Shape) bool {
@@ -964,10 +1044,13 @@ func shapeIsList(s types.Shape) bool {
 //
 //   - an array written out, a shape, is its values added up from 0 with
 //     `+`, an optional one as itself or 0: [1, 2.5] is a float, [] is 0;
-//   - of any other array, ints add up to an int (int<0, max> where none is
-//     negative, true, false and null counted as 1 and 0), floats to a
-//     float, and an int|float stays one, benevolent where it is; an array
-//     that may be empty adds up to 0, so that floats are float|0 there.
+//   - of any other array, ints add up to an int, one value plus any number
+//     more: int<1, max> of a non-empty array of positive-ints, int<0, max>
+//     where none is negative, int<min, 0> where none is positive (true,
+//     false and null counted as 1 and 0), 0 where each is 0; floats add up
+//     to a float, and an int|float stays one, benevolent where it is; an
+//     array that may be empty adds up to 0 as well, so that floats are
+//     float|0 there.
 //
 // ret where the values say nothing.
 func (x *fnCtx) arraySumType(at, ret types.Type, e ast.Node) types.Type {
@@ -982,14 +1065,22 @@ func (x *fnCtx) arraySumType(at, ret types.Type, e ast.Node) types.Type {
 		return v // added up and to 0, still a benevolent int|float
 	}
 	ints, floats := 0, 0
-	nonNegative := true
+	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
 	for _, m := range types.Members(v) {
 		switch m := m.(type) {
 		case types.Int:
 			ints++
-			nonNegative = nonNegative && m.Lo >= 0
-		case types.Bool, types.BoolLit, types.Null:
+			lo, hi = min(lo, m.Lo), max(hi, m.Hi)
+		case types.Bool, types.Null:
 			ints++
+			lo, hi = min(lo, 0), max(hi, 1)
+		case types.BoolLit:
+			ints++
+			b := int64(0)
+			if m.V {
+				b = 1
+			}
+			lo, hi = min(lo, b), max(hi, b)
 		case types.Float, types.FloatLit:
 			floats++
 		default:
@@ -998,8 +1089,16 @@ func (x *fnCtx) arraySumType(at, ret types.Type, e ast.Node) types.Type {
 	}
 	switch {
 	case ints > 0 && floats == 0:
-		if nonNegative {
-			return types.Int{Lo: 0, Hi: math.MaxInt64}
+		if !certainlyHolds(at) {
+			lo, hi = min(lo, 0), max(hi, 0) // nothing to add up: 0
+		}
+		switch {
+		case lo == 0 && hi == 0:
+			return types.IntLit(0)
+		case lo >= 0:
+			return types.Int{Lo: lo, Hi: math.MaxInt64}
+		case hi <= 0:
+			return types.Int{Lo: math.MinInt64, Hi: hi}
 		}
 		return types.TInt
 	case floats > 0 && ints == 0:
@@ -1399,6 +1498,31 @@ func (x *fnCtx) implodeType(args *ast.ArgList, argType func(int) types.Type, ret
 			}
 		}
 	}
+	_, v, ok := types.IterableKV(arr, x.p())
+	if !ok {
+		return ret
+	}
+	// What the values are as strings: an int is written in digits, never
+	// empty and in lower case. A separator that is not empty makes no
+	// result non-empty, as PHPStan has it: implode(',', ['']) is ''.
+	values, ok := stringFacts(types.Map(v, func(m types.Type) types.Type {
+		if _, isInt := m.(types.Int); isInt {
+			return types.TDecimalIntString
+		}
+		return m
+	}))
+	if !ok {
+		return ret
+	}
+	if _, isNever := v.(types.Never); isNever {
+		values = strFacts{nonEmpty: true, lower: true}
+	}
+	s, ok := stringFacts(sep)
+	lower := ok && s.lower && (values.lower || values.numeric && decimalOnly(v))
+	// Non-empty as on main alone: an array that is no union, holding an
+	// entry, of non-empty strings. Ints, and arrays a union holds, may
+	// give '0' (implode(',', [0]) is '0'), which the lattice would take
+	// where a non-falsy-string is declared (zeroPossible).
 	nonEmpty := false
 	switch a := arr.(type) {
 	case types.Array:
@@ -1408,10 +1532,28 @@ func (x *fnCtx) implodeType(args *ast.ArgList, argType func(int) types.Type, ret
 			nonEmpty = nonEmpty || !en.Optional
 		}
 	}
-	if _, v, ok := types.IterableKV(arr, x.p()); ok && nonEmpty && types.IsSubtype(v, types.String{NonEmpty: true}, x.p()) {
-		return types.String{NonEmpty: true}
+	nonEmpty = nonEmpty && types.IsSubtype(v, types.String{NonEmpty: true}, x.p())
+	if !nonEmpty && !lower {
+		return ret
 	}
-	return ret
+	return types.String{NonEmpty: nonEmpty, Lowercase: lower}
+}
+
+// decimalOnly reports values that are ints or decimal-int-strings, whose
+// digits are in lower case.
+func decimalOnly(t types.Type) bool {
+	for _, m := range types.Members(t) {
+		switch m := m.(type) {
+		case types.Int:
+		case types.String:
+			if !m.DecimalInt {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // literalParts spells out the entries of a shape whose every entry is
@@ -1438,21 +1580,14 @@ func literalParts(sh types.Shape) ([]string, bool) {
 }
 
 // formatHasText reports a printf format with literal text beside its
-// conversion specifications: 'publish %s' has, '%s' has not.
+// conversion specifications, read as PHP reads them (parsePrintf):
+// 'publish %s' has, '%s' has not, and neither has "%'xs", whose x pads.
 func formatHasText(format string) bool {
-	for i := 0; i < len(format); i++ {
-		if format[i] != '%' {
-			return true
-		}
-		i++
-		if i < len(format) && format[i] == '%' {
-			return true // a literal percent sign
-		}
-		for i < len(format) && !((format[i] >= 'a' && format[i] <= 'z') || (format[i] >= 'A' && format[i] <= 'Z')) {
-			i++
-		}
+	f, ok := parsePrintf(format)
+	if !ok {
+		return textAsReadBefore(format) // a ValueError: as on main
 	}
-	return false
+	return f.text
 }
 
 // mentionsConst reports a constant expression (`A | B`, parentheses) that
@@ -3610,6 +3745,12 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 				sig.typed = map[ast.Expr]types.Type{}
 			}
 			sig.typed[b.arg.Value] = at
+		}
+		if sig.stub && !b.param.ByRef && b.arg.Value != nil {
+			if x.stubArgs == nil {
+				x.stubArgs = map[ast.Expr]types.Type{}
+			}
+			x.stubArgs[b.arg.Value] = at
 		}
 		if b.arg.Unpack {
 			_, v, ok := types.IterableKV(at, x.p())

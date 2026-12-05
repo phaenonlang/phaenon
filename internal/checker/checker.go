@@ -987,6 +987,11 @@ type fnCtx struct {
 	// closure or an arrow function returns, by the literal.
 	flowNatives map[ast.Expr]types.Type
 	callNatives map[ast.Expr]types.Type
+	// stubArgs is the type each argument of the call of one of PHP's own
+	// functions checked last was given, by the argument: what keptType
+	// reads (keeps.go), so that a chain of such calls types each argument
+	// once and not again at each call around it.
+	stubArgs map[ast.Expr]types.Type
 	// lastCond is set while the last condition of an if/elseif chain is
 	// read, the last elseif with no else or one that only throws: 1, or -1
 	// under a `!`, while the expression read is the whole condition, 0

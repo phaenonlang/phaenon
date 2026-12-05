@@ -1407,7 +1407,7 @@ function walksToIntsOrFails(array $ids): array
         }
         $id = \strlen($id);
     });
-    return $ids; // want P2202 "returns list<int<0, max>|''>"
+    return $ids; // want P2202 "returns list<int<1, max>|''>"
 }
 
 /**

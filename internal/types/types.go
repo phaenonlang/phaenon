@@ -951,10 +951,22 @@ func stringLitFits(v string, s String) bool {
 	if s.DecimalInt && !IsDecimalInt(v) {
 		return false
 	}
-	if s.Lowercase && strings.ToLower(v) != v {
+	if s.Lowercase && hasUpperASCII(v) {
 		return false
 	}
 	return true
+}
+
+// hasUpperASCII reports a letter A to Z: a lowercase-string is one PHP's
+// strtolower() leaves as it is, and since PHP 8.2 that changes those
+// alone, whatever the locale, as PHPStan reads the type. 'É' is one.
+func hasUpperASCII(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if v[i] >= 'A' && v[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
 }
 
 // stringRefines reports whether every m string is an o string.
