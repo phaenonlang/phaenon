@@ -22,8 +22,12 @@
 function random_bytes(int $length): string {}
 
 /**
+ * The digest in hexadecimal digits, in lower case and never empty, as
+ * PHPStan's function map has it; an algorithm PHP does not know throws a
+ * ValueError.
+ *
  * @param string|bytes $data
- * @return ($binary is true ? bytes : string)
+ * @return ($binary is true ? bytes : non-empty-lowercase-string)
  */
 function hash(string $algo, string $data, bool $binary = false, array $options = []): string {}
 
@@ -77,14 +81,18 @@ function openssl_verify(string $data, string $signature, $public_key, string|int
 function strncmp(string $string1, string $string2, int $length): int {}
 
 /**
+ * As hash().
+ *
  * @param string|bytes $string
- * @return ($binary is true ? bytes : string)
+ * @return ($binary is true ? bytes : non-empty-lowercase-string)
  */
 function md5(string $string, bool $binary = false): string {}
 
 /**
+ * As hash().
+ *
  * @param string|bytes $string
- * @return ($binary is true ? bytes : string)
+ * @return ($binary is true ? bytes : non-empty-lowercase-string)
  */
 function sha1(string $string, bool $binary = false): string {}
 

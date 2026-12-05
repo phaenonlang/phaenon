@@ -88,3 +88,18 @@ function var_export(mixed $value, bool $return = false): ?string {}
  * @return ($return is true ? string : true)
  */
 function print_r(mixed $value, bool $return = false): string|true {}
+
+/**
+ * Never below zero, as PHPStan's function map has it; what a non-empty
+ * string or a literal gives is the checker's (keeps.go).
+ *
+ * @return int<0, max>
+ */
+function mb_strlen(string $string, ?string $encoding = null): int {}
+
+/**
+ * The prefix and at least 13 hexadecimal digits.
+ *
+ * @return non-empty-string
+ */
+function uniqid(string $prefix = "", bool $more_entropy = false): string {}
