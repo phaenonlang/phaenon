@@ -45,6 +45,10 @@ type signature struct {
 	// known holds argument types computed before the call is checked (the
 	// receiver of a stdlib method call), so the expression is not typed twice.
 	known map[ast.Expr]types.Type
+	// typed holds, once the call is checked, the type each argument was
+	// given, but a closure's or a partial application's, which are typed
+	// against their parameter.
+	typed map[ast.Expr]types.Type
 	// stub marks a php-src declaration: its by-reference parameters are
 	// read-write unless the overlay says @param-out (PHPStan's functionMap
 	// makes the same distinction), where user code's are writes.
@@ -144,6 +148,9 @@ func (x *fnCtx) call(e *ast.Call, env *state, expected types.Type) types.Type {
 	if lower == "array_map" && e.Args != nil && len(e.Args.Args) > 2 {
 		x.arrayMapOverSeveral(sig, e.Args, env)
 	}
+	if lower == "array_walk" && sig.stub && e.Args != nil {
+		x.arrayWalkCallback(sig, e.Args, env)
+	}
 	ret := x.checkCall(sig, e.Args, env, e.S, expected)
 	if _, isNever := ret.(types.Never); isNever {
 		env.dead = true
@@ -159,6 +166,11 @@ func (x *fnCtx) call(e *ast.Call, env *state, expected types.Type) types.Type {
 		// returns, refined from its arguments, is not what creating the
 		// closure does (sprintf's format, max's operands).
 		return ret
+	}
+	if lower == "array_map" && sig.stub {
+		if t := x.mapWithoutCallback(e.Args, sig, env); t != nil {
+			return t
+		}
 	}
 	return x.specialReturn(lower, e, ret, env)
 }
@@ -237,6 +249,76 @@ func (x *fnCtx) namedCallable(name string) types.Type {
 	return x.callableOf(&signature{name: fn.Name + "()", params: fn.Params, ret: fn.Return, typeParams: fn.TypeParams, stub: isStubFile(fn.File)})
 }
 
+// arrayCallable is the signature behind the array form of a callable whose
+// target is known: [$object, 'method'] on an object of a class that has
+// the method, ['Class', 'method'] or [Foo::class, 'method'] naming a
+// static one; nil otherwise.
+func (x *fnCtx) arrayCallable(s types.Shape) types.Type {
+	var first, method types.Type
+	for _, e := range s.Entries {
+		switch {
+		case e.Optional || !e.IsInt:
+			return nil
+		case e.IntKey == 0:
+			first = e.Type
+		case e.IntKey == 1:
+			method = e.Type
+		}
+	}
+	name, ok := method.(types.StringLit)
+	if len(s.Entries) != 2 || first == nil || !ok {
+		return nil
+	}
+	var cls types.Class
+	byName := false
+	switch f := first.(type) {
+	case types.Class:
+		cls = f
+	case types.Static:
+		if f.Of == nil {
+			return nil
+		}
+		cls = *f.Of
+	case types.This:
+		if f.Of == nil {
+			return nil
+		}
+		cls = *f.Of
+	case types.StringLit:
+		cls, byName = types.Class{Name: f.V}, true
+	default:
+		return nil
+	}
+	cl := x.p().Class(cls.Name)
+	if cl == nil {
+		return nil
+	}
+	cl.Signature()
+	m := cl.FindMethod(name.V)
+	if m == nil || byName && !m.Static {
+		return nil
+	}
+	// The receiver's type arguments are the method's, as for `$b->get(...)`.
+	return x.callableOf(&signature{name: cl.Name + "::" + m.Name + "()", params: m.Params, ret: m.Return, typeParams: m.TypeParams, decl: m.Class, recv: cls,
+		subst: x.memberSubst(cls, m.Class)})
+}
+
+// namesInstanceMethod reports a 'Class::method' string that names a
+// method of a class known that is not static.
+func (x *fnCtx) namesInstanceMethod(name string) bool {
+	cls, meth, ok := strings.Cut(strings.TrimPrefix(name, "\\"), "::")
+	if !ok {
+		return false
+	}
+	cl := x.p().Class(cls)
+	if cl == nil {
+		return false
+	}
+	cl.Signature()
+	m := cl.FindMethod(meth)
+	return m != nil && !m.Static
+}
+
 // defaultType is the type of a parameter's default value as far as it is
 // read here: a literal, a constant, named as the callee's own namespace
 // names it (valueWhereDeclared), a class constant of the declaring class
@@ -307,13 +389,23 @@ func (sig *signature) declaredAt() (*program.File, *program.Scope, *program.Clas
 
 // arrayMapOverSeveral adapts array_map's signature to a call with several
 // arrays: the callback takes one value of each, in order, and the result
-// is a list (keys are not preserved then).
+// is a list (keys are not preserved then). The callback may still be null
+// (mapWithoutCallback).
 func (x *fnCtx) arrayMapOverSeveral(sig *signature, args *ast.ArgList, env *state) {
 	if len(sig.params) < 2 {
 		return
 	}
-	cb, ok := sig.params[0].Type.(types.Callable)
-	if !ok || !cb.HasSig {
+	var cb types.Callable
+	found, nullable := false, false
+	for _, m := range types.Members(sig.params[0].Type) {
+		switch m := m.(type) {
+		case types.Callable:
+			cb, found = m, true
+		case types.Null:
+			nullable = true
+		}
+	}
+	if !found || !cb.HasSig {
 		return
 	}
 	known := map[ast.Expr]types.Type{}
@@ -332,6 +424,9 @@ func (x *fnCtx) arrayMapOverSeveral(sig *signature, args *ast.ArgList, env *stat
 	}
 	callback := *sig.params[0]
 	callback.Type = types.Callable{HasSig: true, Params: values, Return: cb.Return}
+	if nullable {
+		callback.Type = types.Nullable(callback.Type)
+	}
 	params := []*program.Param{&callback}
 	for _, p := range sig.params[1:] {
 		q := *p
@@ -341,6 +436,204 @@ func (x *fnCtx) arrayMapOverSeveral(sig *signature, args *ast.ArgList, env *stat
 	sig.params = params
 	sig.ret = types.Array{Key: types.TInt, Value: cb.Return, List: true}
 	sig.known = known
+}
+
+// arrayWalkCallback adapts array_walk()'s signature to the call: the
+// callback receives a value and a key of the array, and the third
+// argument where the call gives it, after them, so it is callable(V, K):
+// mixed or callable(V, K, A): mixed, as PHPStan's
+// ArrayWalkParameterClosureTypeExtension types it. V and K are what
+// iterating the array gives, read from it rather than inferred, so that a
+// callback's parameters cannot choose them: an object that is no
+// Traversable gives mixed for both, as it does to PHPStan. A third
+// parameter is held to the argument's type where it is given, and a
+// callback that needs one is refused where it is not, as PHP throws an
+// ArgumentCountError then. An unpacked argument may be any of them: the
+// call is checked as the overlay declares it. array_walk_recursive()
+// passes the argument on as well, and its stub's callable says nothing
+// of what it receives, as in PHPStan.
+func (x *fnCtx) arrayWalkCallback(sig *signature, args *ast.ArgList, env *state) {
+	cb := slices.IndexFunc(sig.params, func(p *program.Param) bool { return p.Name == "callback" })
+	if cb < 0 {
+		return
+	}
+	declared, ok := sig.params[cb].Type.(types.Callable)
+	if !ok || !declared.HasSig {
+		return
+	}
+	var array, arg *ast.Arg
+	for i, a := range args.Args {
+		switch {
+		case a.Unpack:
+			return
+		case a.Name != nil && a.Name.Name == "array" || a.Name == nil && i == 0:
+			array = a
+		case a.Name != nil && a.Name.Name == "arg" || a.Name == nil && i == 2:
+			arg = a
+		}
+	}
+	if array == nil || array.Value == nil || array.Placeholder != nil {
+		return
+	}
+	// The array is passed by reference: a variable, a property or an
+	// offset, which reading here does not type twice.
+	key, value, iterable := types.IterableKV(x.pathType(array.Value, env), x.p())
+	if _, never := value.(types.Never); never && !iterable {
+		key, value = types.TMixed, types.TMixed
+	}
+	declared.Params = []types.CallableParam{{Type: value}, {Type: key}}
+	if arg != nil && arg.Value != nil && arg.Placeholder == nil {
+		t := x.expr(arg.Value, env, nil)
+		if sig.known == nil {
+			sig.known = map[ast.Expr]types.Type{}
+		}
+		sig.known[arg.Value] = t
+		declared.Params = append(declared.Params, types.CallableParam{Type: t})
+	}
+	callback := *sig.params[cb]
+	callback.Type = declared
+	sig.params = slices.Clone(sig.params)
+	sig.params[cb] = &callback
+}
+
+// mapWithoutCallback is what array_map(null, …) returns, as PHPStan's
+// ArrayMapFunctionReturnTypeExtension types it: the array itself where one
+// is given, and where several are, a list of tuples that hold a value of
+// each array by position. A value may be null, PHP's filler where an array
+// is shorter than another, unless every array is known to be as long as
+// the others: sealed shapes of one size, or one variable given each time.
+// The list is non-empty where the first array is. PHPStan reads an
+// unpacked argument as an array of its own, and so does this. A callback
+// that may be null or a callable leaves PHPStan sure of neither result,
+// and it has the values mixed, the keys and the list kept, where PHPStan
+// maps the values of a sealed shape through the callback still: mixed is
+// the side of what PHP may return. nil where the callback is not null, or
+// an argument is named. sig is the call's, checked: the arrays
+// arrayMapOverSeveral typed and the callback's type are read from it.
+func (x *fnCtx) mapWithoutCallback(args *ast.ArgList, sig *signature, env *state) types.Type {
+	if len(args.Args) < 2 {
+		return nil
+	}
+	for _, a := range args.Args {
+		if a.Name != nil || a.Value == nil {
+			return nil
+		}
+	}
+	// The callback's type is the one the call gave it: an expression typed
+	// again here, without the type the call expected of it, would be
+	// recorded so for the emitter. A closure has none there, and is not
+	// null.
+	cb := args.Args[0].Value
+	maybe := false
+	if n, ok := constName(cb); !ok || n != "null" {
+		t, ok := sig.typed[cb]
+		if !ok {
+			return nil
+		}
+		switch {
+		case isNullType(t):
+		case types.IsNullable(t) && !types.IsMixed(t):
+			// A callback that may be null maps the values or gives the
+			// array back, and PHPStan, which is sure of neither, has the
+			// values mixed.
+			maybe = true
+		default:
+			return nil
+		}
+	}
+	typeOf := func(e ast.Expr) types.Type {
+		if t, ok := sig.known[e]; ok {
+			return t
+		}
+		return x.pathType(e, env)
+	}
+	arrays := args.Args[1:]
+	first := typeOf(arrays[0].Value)
+	if maybe {
+		if len(arrays) > 1 {
+			return types.Array{Key: types.TInt, Value: types.TMixed, List: true, NonEmpty: iteratesOnce(first)}
+		}
+		key, _, ok := types.IterableKV(first, x.p())
+		if !ok {
+			key = types.TArrayKey
+		}
+		return types.Array{Key: key, Value: types.TMixed, List: isListType(first), NonEmpty: iteratesOnce(first)}
+	}
+	if len(arrays) == 1 {
+		return first
+	}
+	sameSize, size := true, -1
+	sameVar := true
+	firstVar, _ := arrays[0].Value.(*ast.Variable)
+	var values []types.Type
+	for _, a := range arrays {
+		t := typeOf(a.Value)
+		_, v, ok := types.IterableKV(t, x.p())
+		if !ok {
+			v = types.TMixed
+		}
+		values = append(values, v)
+		for _, m := range types.Members(t) {
+			sh, ok := m.(types.Shape)
+			if !ok || sh.Unsealed || slices.ContainsFunc(sh.Entries, func(e types.ShapeEntry) bool { return e.Optional }) ||
+				size >= 0 && len(sh.Entries) != size {
+				sameSize = false
+				break
+			}
+			size = len(sh.Entries)
+		}
+		if v, ok := a.Value.(*ast.Variable); !ok || firstVar == nil || v.Name != firstVar.Name {
+			sameVar = false
+		}
+	}
+	tuple := types.Shape{List: true}
+	for i, v := range values {
+		if !sameSize && !sameVar {
+			v = types.Nullable(v)
+		}
+		tuple.Entries = append(tuple.Entries, types.ShapeEntry{IsInt: true, IntKey: int64(i), Type: v})
+	}
+	return types.Array{Key: types.TInt, Value: tuple, List: true, NonEmpty: iteratesOnce(first)}
+}
+
+// isListType reports an array type every value of which is a list.
+func isListType(t types.Type) bool {
+	members := types.Members(t)
+	for _, m := range members {
+		switch m := m.(type) {
+		case types.Array:
+			if !m.List {
+				return false
+			}
+		case types.Shape:
+			if !m.List && !shapeIsList(m) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(members) > 0
+}
+
+// iteratesOnce reports an array type every value of which holds an entry.
+func iteratesOnce(t types.Type) bool {
+	members := types.Members(t)
+	for _, m := range members {
+		switch m := m.(type) {
+		case types.Array:
+			if !m.NonEmpty {
+				return false
+			}
+		case types.Shape:
+			if !slices.ContainsFunc(m.Entries, func(e types.ShapeEntry) bool { return !e.Optional }) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(members) > 0
 }
 
 // arrayPush retypes the by-reference array of array_push / array_unshift
@@ -1190,11 +1483,45 @@ func keyOrArrayKey(k types.Type) types.Type {
 }
 
 // dynamicCall types $f(...), (expr)(...), [$o, 'm'](...).
-func (x *fnCtx) dynamicCall(e *ast.Call, env *state, expected types.Type) types.Type {
+func (x *fnCtx) dynamicCall(e *ast.Call, env *state, expected types.Type) (result types.Type) {
 	ct := x.expr(e.Callee, env, nil)
 	if e.Args != nil && e.Args.FirstClassCallable {
-		return ct
+		// `$f(...)` is a Closure of what $f calls, with its signature: a
+		// callable's, the function or static method a string names, the
+		// method an array names on a class known. A callable-string or a
+		// callable array whose target is not known makes a Closure of no
+		// signature. What is not known to be a callable stays as it is.
+		return types.Map(ct, func(m types.Type) types.Type {
+			switch c := m.(type) {
+			case types.Callable:
+				c.Closure = true
+				return c
+			case types.StringLit:
+				if x.namesInstanceMethod(c.V) {
+					// 'Svc::inst' of a method that is not static: PHP
+					// binds no object, and PHPStan types it a Closure.
+					return types.TClosure
+				}
+				if named := x.namedCallable(c.V); named != nil {
+					return named
+				}
+			case types.Shape:
+				if target := x.arrayCallable(c); target != nil {
+					return target
+				}
+			}
+			switch m.(type) {
+			case types.String, types.StringLit, types.ClassString, types.Shape:
+				if types.IsSubtype(m, types.TCallable, x.p()) {
+					return types.TClosure
+				}
+			}
+			return m
+		})
 	}
+	// What PHP guarantees the closure returns (flow.go).
+	native := x.calleeNative(e.Callee, env)
+	defer func() { x.noteFlow(e, native, result) }()
 	if types.IsMixed(ct) {
 		x.unknownCallee(e)
 		x.argsOnly(e.Args, env)
@@ -1283,7 +1610,7 @@ func (x *fnCtx) sigOfCallable(c types.Callable) *signature {
 		if name == "" {
 			name = fmt.Sprintf("%d", i+1)
 		}
-		sig.params = append(sig.params, &program.Param{Name: name, Type: p.Type, HasDefault: p.Optional, Variadic: p.Variadic, ByRef: p.ByRef})
+		sig.params = append(sig.params, &program.Param{Name: name, Type: p.Type, HasDefault: p.Optional, Variadic: p.Variadic, ByRef: p.ByRef, PreferRef: p.PreferRef})
 	}
 	return sig
 }
@@ -1324,7 +1651,7 @@ func (x *fnCtx) openCallable(sig *signature) (types.Callable, []*program.TypePar
 		if sig.recv != nil {
 			t = replaceStatic(t, sig.recv)
 		}
-		c.Params = append(c.Params, types.CallableParam{Name: p.Name, Type: t, Optional: p.HasDefault, Variadic: p.Variadic, ByRef: p.ByRef})
+		c.Params = append(c.Params, types.CallableParam{Name: p.Name, Type: t, Optional: p.HasDefault, Variadic: p.Variadic, ByRef: p.ByRef, PreferRef: p.PreferRef})
 	}
 	c.Return = types.Substitute(types.Substitute(c.Return, rename), sig.subst)
 	if sig.recv != nil {
@@ -1375,6 +1702,9 @@ func (x *fnCtx) methodCall(e *ast.MethodCall, env *state, expected types.Type) t
 	delete(x.skippedChain, e) // a mark of an earlier pass over a loop: this one decides
 	if key, ok := x.pathKey(e); ok {
 		if t, ok := env.getPath(key); ok {
+			// The method runs all the same, though its result is the one
+			// remembered (methodwrites.go).
+			x.rememberedOwnCall(e, env)
 			return t // narrowed earlier (assertInstanceOf, instanceof, === null)
 		}
 	}
@@ -1713,6 +2043,9 @@ func (x *fnCtx) methodCallOn(e *ast.MethodCall, obj types.Type, env *state, expe
 						env.invalidateUnder(base)
 					}
 				}
+				if v, ok := unparen(e.Object).(*ast.Variable); ok && v.Name == "this" && !e.Args.Closure() {
+					x.ownCallWrote(env, "this", name, cl, meth) // methodwrites.go
+				}
 				out = append(out, ret)
 			}
 		}
@@ -1753,13 +2086,22 @@ func (x *fnCtx) staticCall(e *ast.StaticCall, env *state, expected types.Type) t
 				x.argsOnly(e.Args, env)
 				return types.TMixed
 			}
-			pc := x.class.ParentClass()
-			if pc == nil {
-				x.reportRefused(x.scopeKnown(), n.S, P2011, "class %s has no parent", x.class.Name)
-				x.argsOnly(e.Args, env)
-				return types.TMixed
+			if x.inTraitBody() {
+				parents := x.traitParents(n.S)
+				if len(parents) == 0 {
+					x.argsOnly(e.Args, env)
+					return types.TMixed
+				}
+				classes = parents
+			} else {
+				pc := x.class.ParentClass()
+				if pc == nil {
+					x.reportRefused(x.scopeKnown(), n.S, P2011, "class %s has no parent", x.class.Name)
+					x.argsOnly(e.Args, env)
+					return types.TMixed
+				}
+				classes = []*program.Class{pc}
 			}
-			classes = []*program.Class{pc}
 			viaParent = true
 			if x.static {
 				recv = types.Static{Of: &types.Class{Name: x.class.Name, Args: selfArgs(x.class)}}
@@ -1845,7 +2187,9 @@ func (x *fnCtx) staticCall(e *ast.StaticCall, env *state, expected types.Type) t
 		}
 		if !meth.Static {
 			// Allowed for parent::/self:: from an instance context of a related class.
-			related := x.class != nil && !x.static && (x.class.IsSubclassOf(cl.Name) || cl.IsSubclassOf(x.class.Name))
+			// In a trait's body, parent:: is the parent of the class that
+			// runs it.
+			related := x.class != nil && !x.static && (x.class.IsSubclassOf(cl.Name) || cl.IsSubclassOf(x.class.Name) || viaParent && x.inTraitBody())
 			if !related {
 				x.report(e.Name.Span(), P2106, "non-static method %s::%s() called statically", meth.Class.Name, name)
 			}
@@ -1874,6 +2218,9 @@ func (x *fnCtx) staticCall(e *ast.StaticCall, env *state, expected types.Type) t
 		// the object and the class's static members.
 		if _, isVoid := meth.Return.(types.Void); isVoid || (!meth.Static && strings.EqualFold(meth.Name, "__construct")) {
 			x.forgetOwnScope(env, meth.Class)
+		}
+		if (viaSelf || viaParent) && !e.Args.Closure() {
+			x.ownCallWrote(env, specialClassName(e.Class.(*ast.Name)), name, cl, meth) // methodwrites.go
 		}
 	}
 	t := types.MakeUnion(out...)
@@ -2035,6 +2382,141 @@ func (x *fnCtx) traitUserMethod(trait *program.Class, name string) *program.Meth
 	return nil
 }
 
+// traitRunners are the classes the trait's body being checked runs in,
+// which `self`, `static` and `parent` name there: the classes that use the
+// trait, those using a trait that uses it included, but a class whose own
+// method replaces the one being checked. PHPStan analyses the body in the
+// context of each. None for a trait no class uses, whose body never runs.
+func (x *fnCtx) traitRunners(trait *program.Class) []*program.Class {
+	var out []*program.Class
+	seen := map[string]bool{}
+	var walk func(t *program.Class)
+	walk = func(t *program.Class) {
+		if seen[strings.ToLower(t.Name)] {
+			return
+		}
+		seen[strings.ToLower(t.Name)] = true
+		for _, u := range x.p().TraitUsers(t.Name) {
+			u.Signature()
+			if x.method != nil && !runsBody(u, x.method) {
+				continue
+			}
+			if u.Kind == ast.KindTrait {
+				walk(u)
+				continue
+			}
+			out = append(out, u)
+		}
+	}
+	walk(trait)
+	return out
+}
+
+// traitTyped reports, in a trait's body, a type that holds the trait's
+// own type: self, static or $this, a value narrowed to one, its name
+// (self::class) or a class-string of one. A type test of such a type is
+// decided for no class using the trait, as the body serves them all:
+// PHPStan, which tests in each user's context, makes no such finding of
+// `$this instanceof Loggable` in a trait where it does in a class. A
+// strict comparison is decided as every user decides it
+// (traitComparison).
+func (x *fnCtx) traitTyped(t types.Type) bool {
+	if !x.inTraitBody() {
+		return false
+	}
+	found := false
+	types.Walk(t, func(m types.Type) {
+		switch m := m.(type) {
+		case types.Class:
+			found = found || strings.EqualFold(m.Name, x.class.Name)
+		case types.Static:
+			found = found || m.Of != nil && strings.EqualFold(m.Of.Name, x.class.Name)
+		case types.This:
+			found = found || m.Of != nil && strings.EqualFold(m.Of.Name, x.class.Name)
+		case types.StringLit:
+			found = found || strings.EqualFold(m.V, x.class.Name)
+		}
+	})
+	return found
+}
+
+// asRunner is t with the trait's own type read as the class u that runs
+// the body: self and its name as u, static and $this as u's.
+func (x *fnCtx) asRunner(t types.Type, u *program.Class) types.Type {
+	own := func(name string) bool { return strings.EqualFold(name, x.class.Name) }
+	return types.MapDeep(t, func(m types.Type) types.Type {
+		switch m := m.(type) {
+		case types.Class:
+			if own(m.Name) {
+				return types.Class{Name: u.Name}
+			}
+		case types.Static:
+			if m.Of != nil && own(m.Of.Name) {
+				return types.Static{Of: &types.Class{Name: u.Name}}
+			}
+		case types.This:
+			if m.Of != nil && own(m.Of.Name) {
+				return types.This{Of: &types.Class{Name: u.Name}}
+			}
+		case types.StringLit:
+			if own(m.V) {
+				return types.StringLit{V: u.Name}
+			}
+		}
+		return m
+	})
+}
+
+// traitComparison decides a strict comparison of types the trait's own
+// type is in as PHPStan does, which reports one only where every class
+// that runs the body decides it alike: apart is that the operands, read
+// as each user, never meet, as `self::class === Other::class` for an
+// Other no user is.
+func (x *fnCtx) traitComparison(l, r types.Type) (apart bool) {
+	runners := x.traitRunners(x.class)
+	if len(runners) == 0 {
+		return false
+	}
+	for _, u := range runners {
+		if types.Overlaps(x.asRunner(l, u), x.asRunner(r, u), x.p()) {
+			return false
+		}
+	}
+	return true
+}
+
+// inTraitBody reports a trait whose body is being checked, where `self`,
+// `static` and `parent` name the class that uses it (traitRunners).
+func (x *fnCtx) inTraitBody() bool {
+	return x.class != nil && x.class.Kind == ast.KindTrait
+}
+
+// traitParents is what `parent`, written at span, names in a trait's
+// body: the parent of each class that runs it. A class that runs it and
+// has no parent is reported (P2011): PHP refuses `parent` there when the
+// body runs, and PHPStan reports it in that class's context
+// (class.noParent).
+func (x *fnCtx) traitParents(span ast.Span) []*program.Class {
+	var parents []*program.Class
+	var orphan *program.Class
+	for _, u := range x.traitRunners(x.class) {
+		pc := u.ParentClass()
+		if pc == nil {
+			if orphan == nil {
+				orphan = u
+			}
+			continue
+		}
+		if !slices.Contains(parents, pc) {
+			parents = append(parents, pc)
+		}
+	}
+	if orphan != nil {
+		x.report(span, P2011, "class %s, which uses trait %s, has no parent", orphan.Name, x.class.Name)
+	}
+	return parents
+}
+
 // traitUserProperties finds a property a trait body uses on $this among the
 // classes using the trait: the users' declarations, the users that lack it
 // (they neither declare it nor allow dynamic properties), and whether a
@@ -2111,7 +2593,17 @@ func (x *fnCtx) newExpr(e *ast.New, env *state, expected types.Type) types.Type 
 	viaString := false
 	switch c := e.Class.(type) {
 	case *ast.Name:
-		if specialClassName(c) == "parent" && x.class != nil {
+		if specialClassName(c) == "parent" && x.inTraitBody() {
+			// The parent of the class that runs the body; the first one's
+			// constructor decides, as the first user's method does.
+			parents := x.traitParents(c.S)
+			if len(parents) == 0 {
+				x.argsOnly(e.Args, env)
+				return types.TObject
+			}
+			cl = parents[0]
+			recv = types.Class{Name: cl.Name}
+		} else if specialClassName(c) == "parent" && x.class != nil {
 			cl = x.class.ParentClass()
 			if cl == nil {
 				x.reportRefused(x.scopeKnown(), c.S, P2011, "class %s has no parent", x.class.Name)
@@ -2159,7 +2651,31 @@ func (x *fnCtx) newExpr(e *ast.New, env *state, expected types.Type) types.Type 
 		return recv
 	}
 	_, viaParam := recv.(types.Param)
-	if !cl.IsInstantiable() && !viaParam && !viaString {
+	// ctorClass is the class whose constructor runs: the class itself, but
+	// in a trait's body, where `new self` and `new static` make the class
+	// that uses the trait, the first of those (traitRunners).
+	ctorClass := cl
+	if n, ok := e.Class.(*ast.Name); ok && cl == x.class && x.inTraitBody() && specialClassName(n) != "" {
+		runners := x.traitRunners(cl)
+		if len(runners) == 0 {
+			x.argsOnly(e.Args, env)
+			return recv
+		}
+		_, isStatic := recv.(types.Static)
+		for _, u := range runners {
+			// A subclass of an abstract user may run `new static`, as in a
+			// class's own body; an enum makes no object either way.
+			if !u.IsInstantiable() && (!isStatic || u.Kind == ast.KindEnum) {
+				what := "abstract class"
+				if u.Kind == ast.KindEnum {
+					what = "enum"
+				}
+				x.report(e.S, P2107, "cannot instantiate %s %s, which uses trait %s", what, u.Name, cl.Name)
+				break
+			}
+		}
+		ctorClass = runners[0]
+	} else if !cl.IsInstantiable() && !viaParam && !viaString {
 		what := "abstract class"
 		switch {
 		case cl.Kind == ast.KindInterface:
@@ -2173,7 +2689,7 @@ func (x *fnCtx) newExpr(e *ast.New, env *state, expected types.Type) types.Type 
 			x.report(e.S, P2107, "cannot instantiate %s %s", what, cl.Name)
 		}
 	}
-	ctor := cl.FindMethod("__construct")
+	ctor := ctorClass.FindMethod("__construct")
 	result := recv
 	// Explicit arguments close the class type: new Foo<User>(…).
 	if c, ok := recv.(types.Class); ok && len(c.Args) == 0 && len(e.TypeArgs) > 0 {
@@ -2200,15 +2716,15 @@ func (x *fnCtx) newExpr(e *ast.New, env *state, expected types.Type) types.Type 
 			x.markResolved(e.S) // a class without a constructor throws nothing
 		}
 		if e.Args != nil && len(e.Args.Args) > 0 && !(viaString && !cl.IsInstantiable()) {
-			x.report(e.Args.S, P2102, "class %s has no constructor but %d arguments are given", cl.Name, len(e.Args.Args))
+			x.report(e.Args.S, P2102, "class %s has no constructor but %d arguments are given", ctorClass.Name, len(e.Args.Args))
 		}
 		x.argsOnly(e.Args, env)
 		return result
 	}
 	if !x.canAccess(ctor.Vis, ctor.Class) {
-		x.report(e.S, P2108, "constructor of %s is %s", cl.Name, ctor.Vis)
+		x.report(e.S, P2108, "constructor of %s is %s", ctorClass.Name, ctor.Vis)
 	}
-	sig := &signature{name: cl.Name + "::__construct()", params: ctor.Params, ret: types.TVoid, typeParams: ctor.TypeParams, recv: recv, decl: ctor.Class, file: methodFile(ctor), node: e, meth: ctor}
+	sig := &signature{name: ctorClass.Name + "::__construct()", params: ctor.Params, ret: types.TVoid, typeParams: ctor.TypeParams, recv: recv, decl: ctor.Class, file: methodFile(ctor), node: e, meth: ctor}
 	// Infer the class's own type arguments from the constructor call.
 	if c, ok := recv.(types.Class); ok && len(c.Args) == 0 && len(cl.TypeParams) > 0 {
 		sig.typeParams = append(append([]*program.TypeParam{}, cl.TypeParams...), ctor.TypeParams...)
@@ -2885,6 +3401,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		arg   *ast.Arg
 		param *program.Param
 		idx   int
+		byRef bool // the argument is passed by reference (sentByRef)
 	}
 	var bindings []bound
 	seenNamed := false
@@ -2905,7 +3422,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 				if n := len(sig.params); n > 0 && sig.params[n-1].Variadic && a.Name == nil {
 					// `f(...$xs)` into `X ...$values`: the elements are the
 					// arguments, typed and unified as such (array_push).
-					bindings = append(bindings, bound{a, sig.params[n-1], i})
+					bindings = append(bindings, bound{arg: a, param: sig.params[n-1], idx: i})
 					continue
 				}
 				t := x.expr(a.Value, env, nil)
@@ -2941,7 +3458,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 						continue
 					}
 				}
-				bindings = append(bindings, bound{a, p, i})
+				bindings = append(bindings, bound{arg: a, param: p, idx: i})
 				continue
 			}
 			if seenNamed {
@@ -2961,8 +3478,11 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 				x.expr(a.Value, env, nil)
 				continue
 			}
-			bindings = append(bindings, bound{a, p, i})
+			bindings = append(bindings, bound{arg: a, param: p, idx: i})
 		}
+	}
+	for i := range bindings {
+		bindings[i].byRef = x.sentByRef(bindings[i].param, bindings[i].arg.Value)
 	}
 	if sig.stub {
 		for _, b := range bindings {
@@ -3034,13 +3554,13 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		return false
 	}
 	for i, b := range bindings {
-		if x.pipeLeft > 0 && !b.param.ByRef {
+		if x.pipeLeft > 0 && !b.byRef {
 			if x.byValue == nil {
 				x.byValue = map[*ast.Arg]bool{}
 			}
 			x.byValue[b.arg] = true
 		}
-		if isClosure(b.arg.Value) && !b.param.ByRef {
+		if isClosure(b.arg.Value) && !b.byRef {
 			continue
 		}
 		pt := paramType(b.param)
@@ -3048,7 +3568,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		if b.arg.Value != nil && b.arg.Value == x.pipeOperand {
 			x.pipeParam, x.pipeSig = b.param, sig
 		}
-		if b.param.ByRef {
+		if b.byRef {
 			x.noteByRef(b.arg.Value)
 			// The variable, or the one an element passed is of: a pipe's
 			// bound argument may not pass it (boundInClosure).
@@ -3085,6 +3605,12 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		}
 		at = x.closeForeignParams(at)
 		argTypes[i] = at
+		if b.arg.Value != nil {
+			if sig.typed == nil {
+				sig.typed = map[ast.Expr]types.Type{}
+			}
+			sig.typed[b.arg.Value] = at
+		}
 		if b.arg.Unpack {
 			_, v, ok := types.IterableKV(at, x.p())
 			if x.silencedNever(b.arg.Value, at, env) {
@@ -3116,7 +3642,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		}
 	}
 	for i, b := range bindings {
-		if isClosure(b.arg.Value) && !b.param.ByRef || argTypes[i] == nil || !isCallableType(argTypes[i]) {
+		if isClosure(b.arg.Value) && !b.byRef || argTypes[i] == nil || !isCallableType(argTypes[i]) {
 			continue
 		}
 		// A closure with open type parameters given to another one's call
@@ -3171,7 +3697,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 			}
 			pt := finalizeParams(paramType(b.param), tps)
 			switch {
-			case b.param.ByRef:
+			case b.byRef:
 				out[i] = "&" + types.PrintQualified(pt)
 			case types.IsAcceptable(types.Substitute(argTypes[i], freshOnly(subst)), pt, x.p()):
 				out[i] = "taken"
@@ -3207,7 +3733,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		choice.generalise(general)
 	}
 	for i, b := range bindings {
-		if !isClosure(b.arg.Value) || b.param.ByRef {
+		if !isClosure(b.arg.Value) || b.byRef {
 			continue
 		}
 		pt := paramType(b.param)
@@ -3292,7 +3818,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		found := false
 		for i, b := range bindings {
 			native := b.param.NativeType
-			if b.param.ByRef || b.arg.Unpack || argTypes[i] == nil || native == nil || mentionsParam(native) || !mentionsTemplate(b.param.Type, template) {
+			if b.byRef || b.arg.Unpack || argTypes[i] == nil || native == nil || mentionsParam(native) || !mentionsTemplate(b.param.Type, template) {
 				continue
 			}
 			at := types.Substitute(argTypes[i], freshOnly(subst))
@@ -3351,7 +3877,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	}
 	// Check acceptability with the final substitution.
 	for i, b := range bindings {
-		if b.param.ByRef || over[b.arg] {
+		if b.byRef || over[b.arg] {
 			continue
 		}
 		pt := paramType(b.param)
@@ -3410,7 +3936,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		env.invalidateCalls(key)
 		// An argument that may be an object or a resource, PHPStan's
 		// `!isObject()->no()`: an array holding objects is none.
-		if forgets && !b.param.ByRef && !b.arg.Unpack && argTypes[i] != nil && mayBeObject(argTypes[i]) {
+		if forgets && !b.byRef && !b.arg.Unpack && argTypes[i] != nil && mayBeObject(argTypes[i]) {
 			x.forgetArgument(env, key, argTypes[i])
 		}
 	}
@@ -3471,7 +3997,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	}
 	// By-reference parameters define or retype their arguments.
 	for i, b := range bindings {
-		if !b.param.ByRef || b.arg.Value == x.pipeOperand {
+		if !b.byRef || b.arg.Value == x.pipeOperand {
 			continue // a piped value is a temporary (P2114): nothing is written back
 		}
 		// The array one of PHP's own array functions takes: what it does to
@@ -3803,6 +4329,51 @@ func isWritable(e ast.Expr) bool {
 		return isWritable(e.Expr)
 	}
 	return false
+}
+
+// sentByRef reports whether PHP passes e to p by reference. A parameter
+// php-src's stub tags @prefer-ref (program.Param.PreferRef) takes a
+// variable by reference and any other argument by value, with no notice:
+// a literal, a constant, a call's result, a member of a nullsafe chain and
+// the left side of |>, which PHP sends as a value. So
+// array_multisort($data, SORT_DESC, $rows) sorts $data and $rows and
+// reads the flag. PHPStan's function map has these parameters by value
+// and writes nothing back to a variable; the checker keeps the variable's
+// type as it does for the other sorts of PHP's own.
+func (x *fnCtx) sentByRef(p *program.Param, e ast.Expr) bool {
+	if !p.ByRef {
+		return false
+	}
+	return !p.PreferRef || isWritable(e) && !shortCircuited(e) && e != x.pipeOperand
+}
+
+// shortCircuited reports a member or an offset of a nullsafe chain, which
+// PHP does not pass by reference (zend_ast_is_short_circuited).
+func shortCircuited(e ast.Expr) bool {
+	for {
+		switch n := e.(type) {
+		case *ast.Paren:
+			e = n.Expr
+		case *ast.Index:
+			e = n.Array
+		case *ast.StaticPropertyFetch:
+			e = n.Class
+		case *ast.StaticCall:
+			e = n.Class
+		case *ast.PropertyFetch:
+			if n.NullSafe {
+				return true
+			}
+			e = n.Object
+		case *ast.MethodCall:
+			if n.NullSafe {
+				return true
+			}
+			e = n.Object
+		default:
+			return false
+		}
+	}
 }
 
 // finalizeParams replaces the callee's own type parameters that were not

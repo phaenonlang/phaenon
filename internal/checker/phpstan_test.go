@@ -121,6 +121,11 @@ func TestPHPStanParity(t *testing.T) {
 		// (design/checker.md §9, "A trait sees its users"), where PHPStan,
 		// analysing once per user, reports it in that user's context.
 		"trait-properties.phn": {"identical.alwaysFalse": true},
+		// A trait no class uses, whose `new self` the file shows unjudged:
+		// PHPStan says on the trait's line that it does not analyse it, a
+		// finding about unused code, which the checker leaves to tooling as
+		// it does return.unusedType.
+		"trait-self-parent.phn": {"trait.unused": true},
 		// Properties a mapping attribute marks: PHPStan needs the framework's
 		// extension to know they are read and written (design/tooling.md §9.2).
 		"unused-attributes.phn":        {"property.onlyWritten": true, "property.unused": true, "property.onlyRead": true},
@@ -128,8 +133,8 @@ func TestPHPStanParity(t *testing.T) {
 	}
 	// allowAt is allowIn for the lines named and no other: PHPStan sees
 	// there, under that identifier, a mistake the checker reports on
-	// another line. A line listed that PHPStan does not report so fails
-	// the run.
+	// another line, or claims there what php does not bear out. A line
+	// listed that PHPStan does not report so fails the run.
 	allowAt := map[string]map[string][]int{
 		// The file's findings are overrides whose native types are apart.
 		// The emitter rewrites those of the overriding method until they
@@ -157,6 +162,34 @@ func TestPHPStanParity(t *testing.T) {
 		// holding that one reading to a user's tag reports code PHPStan
 		// passes (paramout.go).
 		"param-out-inherited.phn": {"paramOut.type": {356}},
+		// An offset a count proved (on one way of two at 244), read after
+		// an assertion narrowed the list to list<int>: PHPStan goes on
+		// reading it as the value type the list had when the count was
+		// tested, int|string, and refuses the sum and the return; the
+		// checker forgets the proved offset where the list's value type
+		// changes and reads the int PHP holds there.
+		"offset-proved-by-count.phn": {"assignOp.invalid": {209}, "return.type": {244}},
+		// is_callable() of [static::class, 'inst'], a method that is not
+		// static, in a body with $this (808): PHP binds it $this where static is the body's
+		// class and not a subclass, where PHPStan has it always false. Of a
+		// static method by static::class that is abstract on the class, in
+		// a static body (883), which PHP cannot call where static is that
+		// class, and of a name that is either a static method or one that
+		// is not (850), where PHPStan has both always true. And of
+		// [static::class, 'inst'] in a static body (847), always false in
+		// PHPStan too, which the checker leaves uncertain: a class-string
+		// decides no test false (callableTarget.method). Of
+		// [static::class, 'run'] in a trait's body that is not static
+		// (992), always false in PHPStan in the context of each class that
+		// uses the trait, where PHP binds $this for an object of each, and
+		// not of a subclass of the one that is not final. A trait no class
+		// uses, which PHPStan does not analyse (1061), and in which the
+		// test decides nothing. And a callable-string is_string() proved
+		// given for a non-falsy-string, which the checker reads as a
+		// non-empty-string, where PHPStan refuses it: '0' names no
+		// function.
+		"is-callable.phn": {"function.impossibleType": {808, 847, 992}, "function.alreadyNarrowedType": {850, 883},
+			"argument.type": {635}, "trait.unused": {1061}},
 		// settype($zs, 'array') of what json_decode() gave, found truthy:
 		// PHPStan's settype() extension types the value by the @var tag,
 		// a list, and calls the test after it always true. That is true
@@ -167,6 +200,40 @@ func TestPHPStanParity(t *testing.T) {
 		// settype() only where PHP's type of the value keeps it
 		// (settypeKeeps).
 		"truthiness-of-a-documented-type.phn": {"ternary.alwaysTrue": {986}},
+		// Claims of PHPStan's that php does not bear out. A single integer
+		// less a range open below, or open above from below 0, is all up
+		// to that integer to PHPStan's integerRangeMath: `5 - $d` of a
+		// `$d = -count($xs)` is int<min, 5> to it, so `> 5` is always false
+		// and `<= 5` always true, where php gives 8 for three entries
+		// (410, 411; 413 of `5 - (count($xs) - 3)`, 8 for an empty list;
+		// 417 of `-=`).
+		// PHPStan types the decrement of a nullable int as an int, where
+		// php leaves the null as it is: each test of null after
+		// `$this->left--;` and `self::$shared--;` is impossible to it, and
+		// php finds the property null where it was (506, 507, 508, 512,
+		// 513).
+		"int-range-arithmetic.phn": {"greater.alwaysFalse": {410, 413, 417}, "smallerOrEqual.alwaysTrue": {411},
+			"identical.alwaysFalse": {506, 507, 513}, "notIdentical.alwaysTrue": {508, 512}},
+		// A test of $row[$field], $field one of a few literal keys: the
+		// checker takes each offset the key may name as tested, narrowed
+		// by what the test leaves of its own type, where PHPStan narrows
+		// the expression alone and runs a foreach over the literals once
+		// per key. PHPStan reports an offset untested where the key is a
+		// parameter (209, 210) or a ternary (222, 223), in the loop's body
+		// before the later keys are tested (235, 236) and past a break that
+		// leaves them untested (253); and mixed past a test that leaves
+		// nothing of an offset's documented type (191, 192), where the
+		// checker has what the test leaves.
+		"offset-tested-keys.phn": {"argument.type": {191, 192, 209, 222, 235, 236}, "return.type": {210, 223, 253}},
+		// A test of a property after a call of a method on the same object
+		// or class that writes it, in its body or in a method it calls:
+		// PHPStan takes a method that returns a value to write nothing and
+		// keeps what it decided before the call. What it claims is untrue
+		// of PHP: the method changes the value, as the comment on each line
+		// says.
+		"method-writes-take-certainty.phn": {"identical.alwaysFalse": {23, 180, 237, 270, 520}, "if.alwaysFalse": {54},
+			"booleanNot.alwaysTrue": {80, 117, 220}, "booleanNot.alwaysFalse": {406}, "ternary.alwaysFalse": {123},
+			"ternary.alwaysTrue": {160, 416}, "deadCode.unreachable": {223}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
@@ -520,10 +587,17 @@ var checkerAlone = map[string][]struct {
 		{P2202, []int{79}, phpRefuses, "the Generator an arrow function returns, returned from a function declared int: \"Return value must be of type int, " +
 			"Generator returned\" whatever the values; PHPStan passes the Generator a call of a closure gives"},
 	},
+	"is-callable.phn": {
+		{P2103, []int{629}, notToldApartYet, "a callable-string a docblock declares, given for a non-empty-string: PHPStan takes it, " +
+			"and the lattice holds no non-emptiness of a callable-string it was not shown, so that the docblock decides no comparison"},
+	},
 	"generator-return-types.phn": {{P2202, []int{29}, phpRefuses, "a generator declared IteratorAggregate, a Traversable but no supertype of Generator: " +
 		"\"Generator return type must be a supertype of Generator, IteratorAggregate given\" when the file compiles; PHPStan admits any Traversable"}},
 	"generator-arrows-nested.phn": {{P2202, []int{43}, phpRefuses, "a closure whose body yields under an array, returned where an array is declared: " +
 		"\"Return value must be of type array, Generator returned\" whatever the values; PHPStan types the closure as the array and passes it"}},
+	"offset-proved-by-count.phn": {{P2402, []int{221}, notToldApartYet, "is_int() of an entry read at an offset count() proved, after an assertion " +
+		"narrowed the list to list<int>: an assertion narrows PHP's type, and PHPStan finds the same test decided of the list's entries read " +
+		"any other way (a foreach, an offset under ??); of the proved offset it keeps the value type the list had when the count was tested"}},
 	"numeric-keys.phn": {
 		{P2202, []int{49}, notToldApartYet, "(string) of a key that is an int stays an int key; PHPStan reads it as a string key"},
 		{P2103, []int{147, 149}, notToldApartYet, "the same"},
@@ -561,14 +635,14 @@ var checkerAlone = map[string][]struct {
 	},
 	"shapes-held.phn": {{P2103, []int{137, 499, 505}, notToldApartYet, "a general array and longer tuples given as variables their functions name several times: " +
 		"the proof is the parameter's only occurrence"}},
+	"int-range-arithmetic.phn": {
+		{P2402, []int{437, 441}, notToldApartYet, "the counter of a for loop counting down, after the loop: what its failing condition leaves of it, " +
+			"int<min, -1> and int<min, 0>, which PHPStan joins with the value the counter started with, an int. The loop's flow is no proof"},
+		{P2401, []int{437, 441}, notToldApartYet, "the same, the code under the test"},
+	},
 	"untouched.phn": {
 		{P2402, []int{197}, notToldApartYet, "is_float() on a power to -1, a float always; PHPStan has a benevolent (float|int) there and says nothing"},
 		{P2301, []int{271, 272}, notToldApartYet, "`**` on a string parameter named twice, where PHPStan learns nothing between the two: the price of proving by the only occurrence"},
-	},
-	"steps.phn": {
-		{P2202, []int{117, 127}, falseFinding, "a ranged int stepped is a plain int, as the checker computes with no range: PHPStan has int<1, max> for " +
-			"non-negative-int stepped, null or not, and the return passes"},
-		{P2201, []int{137}, falseFinding, "the same, written into a property documented non-negative-int|null"},
 	},
 	"string-steps.phn": {
 		{P2301, []int{82}, notToldApartYet, "the step of a key of array<array-key, int>, an int|string here and a benevolent (int|string) to PHPStan: a foreach's key is no value both read alike"},
