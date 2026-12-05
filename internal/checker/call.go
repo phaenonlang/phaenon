@@ -3010,8 +3010,10 @@ func (x *fnCtx) newExpr(e *ast.New, env *state, expected types.Type) types.Type 
 		for i, tp := range cl.TypeParams {
 			if t, ok := sig.subst[tp.Name]; ok {
 				// Generalised, as PHPStan does: new ArrayObject(['a']) is
-				// ArrayObject<int, string>, not ArrayObject<0, 'a'>.
-				args[i] = widenType(t)
+				// ArrayObject<int, string>, not ArrayObject<0, 'a'>; under
+				// its declared bound, as PHPStan reads the class's
+				// (generaliseInferred).
+				args[i] = generaliseInferred(t, tp, tp.Bound, true, x.p())
 			} else if want.Name != "" {
 				args[i] = want.Args[i]
 			} else if tp.Default != nil {
@@ -3604,6 +3606,10 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	for _, tp := range sig.typeParams {
 		delete(subst, tp.Name)
 	}
+	// The receiver's type arguments, which a method's own type parameter
+	// reads its bound through (`U of T` on a `Box<string>` is `U of
+	// string`), as PHPStan reads it when it generalises (generaliseInferred).
+	recvSubst := maps.Clone(subst)
 	for i, a := range sig.explicit {
 		if i < len(tps) {
 			subst[tps[i].Name] = a
@@ -4076,6 +4082,14 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	// the type expected of it is the closure's (partialChoice), and the
 	// closure is checked against it, as any value is, with the type
 	// parameters chosen.
+	// What the arguments decided, before the expected type has its say:
+	// that alone is generalised in the result (generaliseInferred).
+	fromArgs := map[string]types.Type{}
+	for _, tp := range tps[:len(sig.typeParams)] {
+		if v, ok := subst[tp.Name]; ok && inferable[tp.Name] {
+			fromArgs[tp.Name] = v
+		}
+	}
 	if len(inferable) > 0 && !partial && expected != nil && sig.ret != nil && !mentionsFreshParam(expected) {
 		unify(renameForeign(types.Substitute(types.Substitute(sig.ret, rename), subst)), expected, subst, inferable, x.p())
 	}
@@ -4430,13 +4444,36 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	if ret == nil {
 		ret = types.TMixed
 	} else {
-		ret = types.Substitute(types.Substitute(ret, rename), subst)
+		// A type parameter of the callee's own that the arguments decided is
+		// generalised where the result holds it in a generic class's type
+		// argument, as PHPStan does: `wrap('abc')` is a `Box<string>`. Not
+		// one the expected type changed, nor a partial application's,
+		// whose type parameters are chosen by a rule of their own
+		// (partialChoice).
+		// The generalised type stands in a placeholder of its own until
+		// the rest is substituted: it may name the caller's `T`, which
+		// subst has under the callee's declared names too.
+		inObjects, generalised := map[string]types.Type{}, map[string]types.Type{}
+		for i, tp := range sig.typeParams {
+			name := tps[i].Name
+			v, ok := subst[name]
+			before, decided := fromArgs[name]
+			if partial || !ok || !decided || !types.Equal(v, before) {
+				continue
+			}
+			if g := generaliseInferred(v, tp, types.Substitute(tp.Bound, recvSubst), false, x.p()); !types.Equal(g, v) {
+				hole := name + "\x00generalised"
+				inObjects[name], generalised[hole] = types.Param{Name: hole}, g
+			}
+		}
+		ret = types.Substitute(generaliseInObjects(types.Substitute(ret, rename), inObjects), subst)
 		ret = renameForeign(ret)
 		ret = types.Substitute(ret, freshOnly(subst))
 		ret = finalizeParams(ret, tps)
 		if mentionsFreshParam(ret) {
 			ret = finalizeParams(types.Substitute(ret, freshOnly(subst)), tps) // `U of T`
 		}
+		ret = types.Substitute(ret, generalised)
 		if sig.recv != nil {
 			ret = replaceStatic(ret, sig.recv)
 		}

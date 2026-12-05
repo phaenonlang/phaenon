@@ -1,0 +1,209 @@
+// A type argument nobody wrote is inferred as PHPStan infers it, which is
+// the model of PHPStan's inference the checker keeps (design/roadmap.md
+// D35, checker.md §9): a literal is generalised at a `new` and at a call
+// of a generic function or method, unless the type parameter is covariant
+// or its bound is scalar; under a bound written `array-key` a refinement
+// is generalised too; and a meet with a literal, what `$a === 5` leaves of
+// a `T`, is generalised to the parameter. Written in docblocks, so that
+// the parity run holds every line to PHPStan.
+
+enum Suit { case Hearts; case Spades; }
+
+/** @template T */
+final class Box {
+    /** @param T $v */
+    public function __construct(public mixed $v) {}
+
+    /**
+     * @template U
+     * @param U $v
+     * @return Box<U>
+     */
+    public static function of(mixed $v): Box { return new Box($v); }
+
+    /**
+     * @template U
+     * @param U $u
+     * @return Box<U>
+     */
+    public function with(mixed $u): Box { return new Box($u); }
+}
+
+/** @template-covariant T */
+final class CBox {
+    /** @param T $v */
+    public function __construct(public readonly mixed $v) {}
+}
+
+/** @template T of string */
+final class SBox {
+    /** @param T $v */
+    public function __construct(public mixed $v) {}
+}
+
+/** @template T of int */
+final class IBox {
+    /** @param T $v */
+    public function __construct(public mixed $v) {}
+}
+
+/** @template T of array-key */
+final class KBox {
+    /** @param T $v */
+    public function __construct(public mixed $v) {}
+}
+
+/** @template T of int|string */
+final class UBox {
+    /** @param T $v */
+    public function __construct(public mixed $v) {}
+}
+
+/**
+ * @template T
+ * @param T $v
+ * @return Box<T>
+ */
+function wrap(mixed $v): Box { return new Box($v); }
+
+/**
+ * @template T of string
+ * @param T $v
+ * @return SBox<T>
+ */
+function wrapS(string $v): SBox { return new SBox($v); }
+
+/**
+ * @template T of array-key
+ * @param T $v
+ * @return Box<T>
+ */
+function wrapK(int|string $v): Box { return new Box($v); }
+
+/**
+ * @template T
+ * @param T $v
+ * @return T
+ */
+function id(mixed $v): mixed { return $v; }
+
+/** @param Box<string> $b */
+function takes(Box $b): void {}
+/** @param Box<'a'> $b */
+function takesA(Box $b): void {}
+/** @param Box<Box<string>> $b */
+function takesBB(Box $b): void {}
+/** @param Box<int> $b */
+function takesInt(Box $b): void {}
+/** @param Box<Suit> $b */
+function takesSuit(Box $b): void {}
+/** @param Box<array{n: int}> $b */
+function takesShape(Box $b): void {}
+/** @param CBox<string> $b */
+function takesC(CBox $b): void {}
+/** @param CBox<'a'> $b */
+function takesCA(CBox $b): void {}
+/** @param CBox<int> $b */
+function takesCI(CBox $b): void {}
+/** @param SBox<string> $b */
+function takesS(SBox $b): void {}
+/** @param SBox<'a'> $b */
+function takesSA(SBox $b): void {}
+/** @param IBox<int> $b */
+function takesI(IBox $b): void {}
+/** @param KBox<string> $b */
+function takesK(KBox $b): void {}
+/** @param KBox<lowercase-string> $b */
+function takesKL(KBox $b): void {}
+/** @param UBox<int|string> $b */
+function takesU(UBox $b): void {}
+/** @param 'a' $a */
+function takesLitA(string $a): void {}
+
+/**
+ * @param Box<'x'> $bx
+ * @param non-empty-string $ne
+ */
+function atCalls(Box $bx, string $ne, string $s): void
+{
+    // A literal is generalised in the result of a generic function or
+    // method, where it stands in a generic class's type argument.
+    takes(wrap('abc'));
+    takesBB(wrap(wrap('abc')));
+    takes(Box::of('abc'));
+    takes($bx->with('abc'));
+    takes(wrap($bx->v));
+    takesInt(wrap(5));
+    takesShape(wrap(['n' => 1]));
+    takesA(wrap('a')); // want P2103 "Box<string> given"
+    // Not a refinement, nor an enum case.
+    takes(wrap($ne)); // want P2103 "Box<non-empty-string> given"
+    takesSuit(wrap(Suit::Hearts)); // want P2103 "Box<Suit::Hearts> given"
+    // Not under a scalar bound.
+    takesSA(wrapS('a'));
+    takesS(wrapS('abc')); // want P2103 "SBox<'abc'> given"
+    // Under array-key, a refinement too.
+    takes(wrapK(strtolower($s)));
+    takes(wrapK('abc'));
+    // Not where the result holds the type parameter bare.
+    takesLitA(id('a'));
+}
+
+/** @param non-empty-string $ne */
+function atNew(string $ne, string $s): void
+{
+    // A literal is generalised at a `new`.
+    takes(new Box('abc'));
+    takesA(new Box('a')); // want P2103 "Box<string> given"
+    takes(new Box($ne)); // want P2103 "Box<non-empty-string> given"
+    // Not for a covariant type parameter: the literal is a string.
+    takesC(new CBox('abc'));
+    takesCA(new CBox('a'));
+    takesCI(new CBox('abc')); // want P2103 "CBox<'abc'> given"
+    // Not under a scalar bound, `int|string` among them.
+    takesSA(new SBox('a'));
+    takesS(new SBox('abc')); // want P2103 "SBox<'abc'> given"
+    takesI(new IBox(5)); // want P2103 "IBox<5> given"
+    takesU(new UBox('abc')); // want P2103 "UBox<'abc'> given"
+    // Under array-key, a refinement too.
+    takesK(new KBox(strtolower($s)));
+    takesK(new KBox('abc'));
+    takesK(new KBox($ne));
+    takesKL(new KBox(strtolower($s))); // want P2103 "KBox<string> given"
+}
+
+/** @template T of int */
+final class IntSink {
+    /** @param Box<T> $b */
+    public function put(Box $b): void {}
+
+    /** @param IBox<T> $b */
+    public function putI(IBox $b): void {}
+
+    /** @param T $a */
+    public function go(int $a): void
+    {
+        if ($a === 5) {
+            // The meet `T&5` generalises to the parameter.
+            $this->put(new Box($a));
+            $this->put(wrap($a));
+            // Under a scalar bound it is kept, and is no `T`.
+            $this->putI(new IBox($a)); // want P2103 "IBox<T&5> given"
+        }
+    }
+}
+
+/** @template T */
+final class Sink {
+    /** @param Box<T> $b */
+    public function put(Box $b): void {}
+
+    /** @param T $a */
+    public function go(mixed $a): void
+    {
+        if ($a === 5) {
+            // Without a bound the meet is `T&int`, no `T`.
+            $this->put(new Box($a)); // want P2103 "Box<T&int> given"
+        }
+    }
+}
