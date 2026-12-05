@@ -111,7 +111,7 @@ func (x *fnCtx) condOf(e ast.Expr, env *state) (then, els *state) {
 		then = env.clone()
 		for _, v := range e.Vars {
 			x.idleNullsafe(v, env, "isset()", "in isset()")
-			t := x.exprLenient(v, env)
+			t := x.exprQuiet(v, env)
 			x.narrowPathWith(then, v, t, types.StripNull, true)
 			x.excluded(then, v, types.TNull)
 			x.issetChain(then, v)
@@ -119,7 +119,7 @@ func (x *fnCtx) condOf(e ast.Expr, env *state) (then, els *state) {
 		x.condValueType = types.TBool
 		els = env.clone()
 		if len(e.Vars) == 1 {
-			t := x.exprLenient(e.Vars[0], env)
+			t := x.exprQuiet(e.Vars[0], env)
 			if _, isVar := e.Vars[0].(*ast.Variable); isVar && !x.maybeUndefined(e.Vars[0], env) {
 				x.narrowPathWith(els, e.Vars[0], t, func(m types.Type) types.Type { return types.Intersect(m, types.TNull, x.p()) }, false)
 			}
@@ -127,7 +127,7 @@ func (x *fnCtx) condOf(e ast.Expr, env *state) (then, els *state) {
 		return then, els
 	case *ast.Empty:
 		x.idleNullsafe(e.Expr, env, "empty()", "in empty()")
-		t := x.exprLenient(e.Expr, env)
+		t := x.exprQuiet(e.Expr, env)
 		then, els = env.clone(), env.clone()
 		// empty() is a test of truthiness of a value that may be unset.
 		x.narrowPathWith(then, e.Expr, t, types.Falsy, false)
@@ -1958,7 +1958,7 @@ func (x *fnCtx) coalesceCompared(then, els *state, side ast.Expr, other types.Ty
 	}
 	saved := x.c.mark() // both operands were typed with the comparison already
 	def := x.exprLenient(co.Right, env)
-	inner := types.StripNull(x.exprLenient(co.Left, env))
+	inner := types.StripNull(x.exprQuiet(co.Left, env))
 	x.c.rollback(saved)
 	switch {
 	case types.IsMixed(def) || types.IsMixed(inner):

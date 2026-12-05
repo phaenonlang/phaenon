@@ -1,0 +1,187 @@
+namespace App\QuietOffsets;
+
+// `??`, `??=`, isset() and empty() read an offset quietly, and PHP reads an
+// offset of null, a bool, a number or a resource there as null, as it
+// reads a missing one: `$parts[1] ?? $d` with $parts false is $d, without
+// a warning. So such a member of the array adds null to the offset's type,
+// which the test takes out: the value that may be `false`, as PHP's own
+// functions return it (preg_split(), file(), parse_url()), reads as its
+// array. Anywhere else the read is P2302, as PHP warns there, and an
+// object refuses offsets under `??` too. Plain PHP, so that PHPStan reads
+// this file as written.
+
+function takeString(string $s): void
+{
+}
+
+/**
+ * @param list<string> $l
+ */
+function takeList(array $l): void
+{
+}
+
+/**
+ * @param list<string>|false $parts
+ */
+function listOrFalse(array|false $parts, string $d): string
+{
+    return $parts[1] ?? $d;
+}
+
+function split(string $member, string $d): string
+{
+    $parts = preg_split('/\s+as\s+/', $member, 2);
+    return $parts[1] ?? $d;
+}
+
+/**
+ * @param array<string, int>|false $m
+ */
+function mapOrFalse(array|false $m): int
+{
+    return $m['a'] ?? 0;
+}
+
+function stringOrFalse(string|false $s): string
+{
+    return $s[0] ?? 'x';
+}
+
+/**
+ * @param list<string>|true $t
+ * @param list<string>|bool $b
+ * @param list<string>|int $i
+ * @param list<string>|float $f
+ * @param list<string>|resource $r
+ */
+function otherScalars(array|true $t, array|bool $b, array|int $i, array|float $f, mixed $r, string $d): void
+{
+    takeString($t[1] ?? $d);
+    takeString($b[1] ?? $d);
+    takeString($i[1] ?? $d);
+    takeString($f[1] ?? $d);
+    takeString($r[1] ?? $d);
+    takeString(($t[1]) ?? $d);
+}
+
+/**
+ * @param list<string>|false $parts
+ */
+function variableKey(array|false $parts, int $i, string $d): string
+{
+    return $parts[$i] ?? $d;
+}
+
+/**
+ * @param array<string, array<string, string>>|false $outer
+ * @param array<string, array<string, string>|false> $inner
+ * @param array<string, array<string, string>|int> $number
+ */
+function nested(array|false $outer, array $inner, array $number, string $d): void
+{
+    takeString($outer['a']['b'] ?? $d);
+    takeString($inner['a']['b'] ?? $d);
+    takeString($number['a']['b'] ?? $d);
+}
+
+final class Holder
+{
+    /**
+     * @var list<string>|false
+     */
+    public array|false $parts = false;
+
+    /**
+     * @return list<string>|false
+     */
+    public function parts(): array|false
+    {
+        return $this->parts;
+    }
+
+    public function first(string $d): string
+    {
+        return $this->parts[0] ?? $d;
+    }
+
+    public function firstOfCall(string $d): string
+    {
+        return $this->parts()[0] ?? $d;
+    }
+}
+
+/**
+ * @return list<string>|false
+ */
+function partsOf(string $s): array|false
+{
+    return preg_split('/,/', $s);
+}
+
+function throughCalls(Holder $h, ?Holder $maybe, string $s, string $d): void
+{
+    takeString(partsOf($s)[0] ?? $d);
+    takeString($h->parts[0] ?? $d);
+    takeString($maybe?->parts[0] ?? $d);
+    takeString($maybe?->parts()[0] ?? $d);
+}
+
+/**
+ * @param list<string>|false $parts
+ */
+function tested(array|false $parts): string
+{
+    if (isset($parts[1])) {
+        takeString($parts[1]);
+    }
+    if (!empty($parts[2])) {
+        takeString($parts[2]);
+    }
+    if (!isset($parts[0])) {
+        return '';
+    }
+    return $parts[0];
+}
+
+/**
+ * @param list<string>|false $parts
+ */
+function testedInline(array|false $parts): string
+{
+    return isset($parts[1]) ? $parts[1] : '';
+}
+
+/**
+ * @param array<int, string>|false $parts
+ */
+function assignedIfNull(array|false $parts): void
+{
+    $parts[1] ??= 'x'; // want P2302 "cannot use false as an array"
+    takeString($parts[1]);
+}
+
+// Outside those tests the read is PHP's warning, and an object's offset
+// is refused under `??` too.
+
+function sink(mixed $v): void
+{
+}
+
+/**
+ * @param list<string>|false $parts
+ * @param array<string, array<string, string>|false> $inner
+ */
+function plainReads(array|false $parts, array $inner): void
+{
+    sink($parts[0]); // want P2302 "cannot use false as an array"
+    sink($inner['a']['b']); // want P2302 "cannot use false as an array"
+}
+
+/**
+ * @param list<string>|\stdClass $o
+ */
+function objectMember(array|\stdClass $o, string $d): string
+{
+    return $o[1] ?? $d; // want P2302 "cannot use stdClass as an array", P2202 "returns mixed"
+}
