@@ -3,6 +3,43 @@
 From 0.3.0 on, release-please writes each entry from the Conventional Commits merged since the
 previous release (`release-please-config.json`). The two releases before were cut by hand.
 
+## [0.8.1](https://github.com/phaenonlang/phaenon/compare/v0.8.0...v0.8.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **checker:** ++ steps the null of a nullable int to 1, as PHP does ([#152](https://github.com/phaenonlang/phaenon/issues/152)) ([4e4d719](https://github.com/phaenonlang/phaenon/commit/4e4d719b7b43d126623811f0258f454e052676c1))
+* **checker:** a [@var](https://github.com/var) tag over null is held to what the two share ([#153](https://github.com/phaenonlang/phaenon/issues/153)) ([0ddfa04](https://github.com/phaenonlang/phaenon/commit/0ddfa042651d261dce7742ddde33450451d9ddde))
+* **checker:** a by-reference argument holds what PHP's functions write ([#141](https://github.com/phaenonlang/phaenon/issues/141)) ([0b77c61](https://github.com/phaenonlang/phaenon/commit/0b77c61c987e88965d62e098f539cad01bf758ae))
+* **checker:** a closure call leaves what PHPStan leaves by reference ([#160](https://github.com/phaenonlang/phaenon/issues/160)) ([0099c43](https://github.com/phaenonlang/phaenon/commit/0099c43ff361fa54bf0f43f1c52b29719bcf07b4))
+* **checker:** a division and a power are typed as PHPStan types them ([#143](https://github.com/phaenonlang/phaenon/issues/143)) ([12145f8](https://github.com/phaenonlang/phaenon/commit/12145f8ddc093fca1a66a7ddb40755a5f59f1cba))
+* **checker:** a function's body is held to its [@param-out](https://github.com/param-out) types ([#135](https://github.com/phaenonlang/phaenon/issues/135)) ([3483a07](https://github.com/phaenonlang/phaenon/commit/3483a072b89ac108dd9648099c55b23022f90bf8))
+* **checker:** a method that writes a property takes its certainty ([#168](https://github.com/phaenonlang/phaenon/issues/168)) ([6464ba8](https://github.com/phaenonlang/phaenon/commit/6464ba86011de77c766bcf19121c8ac3553f2abd))
+* **checker:** a never value draws no finding in a branch that cannot run ([#158](https://github.com/phaenonlang/phaenon/issues/158)) ([b370bad](https://github.com/phaenonlang/phaenon/commit/b370bad2a6bccedbdf9ad2f2ed6b9da0b87bc3bd))
+* **checker:** a nullable type keeps null under a refining docblock ([#142](https://github.com/phaenonlang/phaenon/issues/142)) ([15dc161](https://github.com/phaenonlang/phaenon/commit/15dc161a334282cbc58827915286fbd04500ac88))
+* **checker:** a range a docblock alone gives decides no truthiness test ([#149](https://github.com/phaenonlang/phaenon/issues/149)) ([8428873](https://github.com/phaenonlang/phaenon/commit/842887314d87b2f69745e143a772b63d6e88df5b))
+* **checker:** a range computed of ints holds every value PHP gives ([#167](https://github.com/phaenonlang/phaenon/issues/167)) ([385903e](https://github.com/phaenonlang/phaenon/commit/385903e1cfe2153808779bc5924051cacd9bb211))
+* **checker:** a range inferred from arguments decides no comparison ([#145](https://github.com/phaenonlang/phaenon/issues/145)) ([1cfaa1a](https://github.com/phaenonlang/phaenon/commit/1cfaa1a40f8d0777c8f7d2d1a103d4996f7065e9))
+* **checker:** a string literal's type holds the value PHP gives it ([#150](https://github.com/phaenonlang/phaenon/issues/150)) ([e257a46](https://github.com/phaenonlang/phaenon/commit/e257a46dd194a8b4a06aa25293228b443e23cff8))
+* **checker:** a test of $row[$field] narrows each offset by its own type ([#166](https://github.com/phaenonlang/phaenon/issues/166)) ([c268479](https://github.com/phaenonlang/phaenon/commit/c268479144cd6c207192fec114f497beb2d1b05e)), closes [#165](https://github.com/phaenonlang/phaenon/issues/165)
+* **checker:** a write at an offset count() proves keeps the list ([#162](https://github.com/phaenonlang/phaenon/issues/162)) ([41cbc0a](https://github.com/phaenonlang/phaenon/commit/41cbc0a1685ad952e7bdfc089012d6dd84f0b3d4))
+* **checker:** an object given to a call with side effects is forgotten ([#144](https://github.com/phaenonlang/phaenon/issues/144)) ([9d73f67](https://github.com/phaenonlang/phaenon/commit/9d73f675c51b3bad5540fead270beede585dfae5))
+* **checker:** an object whose class equals Dog::class is a Dog ([#156](https://github.com/phaenonlang/phaenon/issues/156)) ([c65b87a](https://github.com/phaenonlang/phaenon/commit/c65b87afb58ab38e53fb514ee0416a113bc34ee5))
+* **checker:** an offset of false read under ?? is null, not mixed ([#171](https://github.com/phaenonlang/phaenon/issues/171)) ([2efab3c](https://github.com/phaenonlang/phaenon/commit/2efab3c490a23e153de370544be8dc10ba47dc85))
+* **checker:** an override inherits the [@param-out](https://github.com/param-out) of the method it overrides ([#139](https://github.com/phaenonlang/phaenon/issues/139)) ([b389378](https://github.com/phaenonlang/phaenon/commit/b3893783cc0f28d15a61f541b8832b109ccb5a11))
+* **checker:** arithmetic on int ranges gives the range PHPStan computes ([#164](https://github.com/phaenonlang/phaenon/issues/164)) ([cf34f0c](https://github.com/phaenonlang/phaenon/commit/cf34f0c93a7b9e200877734ecb0b134c1c5c329e))
+* **checker:** array_map() takes null for its callback ([#155](https://github.com/phaenonlang/phaenon/issues/155)) ([e63474d](https://github.com/phaenonlang/phaenon/commit/e63474d80359ec05c53307e2ebcff6d63b7b3b8d))
+* **checker:** array_multisort() takes its sort flags by value ([#159](https://github.com/phaenonlang/phaenon/issues/159)) ([3469259](https://github.com/phaenonlang/phaenon/commit/346925970d4db9f803aba7cf0dd6128bd2c41543))
+* **checker:** array_walk() passes its third argument to the callback ([#157](https://github.com/phaenonlang/phaenon/issues/157)) ([156a0f8](https://github.com/phaenonlang/phaenon/commit/156a0f8fd9fed2e89c0ea6fdfc6b93cc69bf5d83))
+* **checker:** is_callable() meets a string or an array as PHPStan does ([#147](https://github.com/phaenonlang/phaenon/issues/147)) ([051ba81](https://github.com/phaenonlang/phaenon/commit/051ba814e2d96c64485f634398f05093f92a7649))
+* **checker:** no ignore comment silences an override compiled otherwise ([#138](https://github.com/phaenonlang/phaenon/issues/138)) ([6d534a3](https://github.com/phaenonlang/phaenon/commit/6d534a3ec8282ce1b38f99ab8d3cedcd4b0c8279))
+* **checker:** no ignore comment silences code PHP refuses ([#136](https://github.com/phaenonlang/phaenon/issues/136)) ([45feb1e](https://github.com/phaenonlang/phaenon/commit/45feb1ea937b4d7be3d8a04f078d7660e963b8f1))
+* **checker:** PHP's string and int functions keep what their argument's type says ([#169](https://github.com/phaenonlang/phaenon/issues/169)) ([ccb753c](https://github.com/phaenonlang/phaenon/commit/ccb753c8ae59bd63002756770dc617e2329ed2e5))
+* **checker:** preg_replace_callback() hands offsets to a closure ([#161](https://github.com/phaenonlang/phaenon/issues/161)) ([712d258](https://github.com/phaenonlang/phaenon/commit/712d25851a39f48e63082df2189462d208e14e38))
+* **checker:** self, static and parent in a trait name the class using it ([#154](https://github.com/phaenonlang/phaenon/issues/154)) ([ad12209](https://github.com/phaenonlang/phaenon/commit/ad12209b0bfde41d3ecda34ef4055ccda9fc278d))
+* **checker:** self:: forwards static, and a [@param-out](https://github.com/param-out) static is the receiver's class ([#140](https://github.com/phaenonlang/phaenon/issues/140)) ([b1d2dfc](https://github.com/phaenonlang/phaenon/commit/b1d2dfcc613f84db2ba4bcdcab34f95b22ed6fb7))
+* **checker:** what PHP guarantees of a value holds where it is passed on ([#163](https://github.com/phaenonlang/phaenon/issues/163)) ([c574378](https://github.com/phaenonlang/phaenon/commit/c574378819543a1184ffffbb291ed4c31e1499f8))
+
 ## [0.8.0](https://github.com/phaenonlang/phaenon/compare/v0.7.2...v0.8.0) (2026-11-26)
 
 
