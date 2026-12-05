@@ -128,8 +128,9 @@ func scalarBound(b types.Type) bool {
 // argument: a literal is its kind, a refinement of a string or a range of
 // integers the plain type, an enum case its enum; a shape keeps its keys
 // and generalises its values, as an array its key and value, a generic
-// class its type arguments and a closure its return type, all the way
-// down. A class-string and a callable-string stay as they are.
+// class its type arguments, an object shape its properties and a callable
+// its parameters and return type, all the way down. A class-string and a
+// callable-string stay as they are.
 func generaliseAll(t types.Type, h types.Hierarchy) types.Type {
 	switch v := t.(type) {
 	case types.StringLit:
@@ -191,6 +192,22 @@ func generaliseAll(t types.Type, h types.Hierarchy) types.Type {
 		if v.Return != nil {
 			v.Return = generaliseAll(v.Return, h)
 		}
+		if len(v.Params) > 0 {
+			params := make([]types.CallableParam, len(v.Params))
+			for i, p := range v.Params {
+				p.Type = generaliseAll(p.Type, h)
+				params[i] = p
+			}
+			v.Params = params
+		}
+		return v
+	case types.ObjectShape:
+		entries := make([]types.ShapeEntry, len(v.Entries))
+		for i, e := range v.Entries {
+			e.Type = generaliseAll(e.Type, h)
+			entries[i] = e
+		}
+		v.Entries = entries
 		return v
 	}
 	return t

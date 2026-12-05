@@ -87,6 +87,42 @@ function wrapK(int|string $v): Box { return new Box($v); }
  */
 function id(mixed $v): mixed { return $v; }
 
+/**
+ * @template T
+ * @template U
+ * @param T $v
+ * @param callable(T): U $f
+ * @return Box<U>
+ */
+function apply(mixed $v, callable $f): Box { return new Box($f($v)); }
+
+/**
+ * @template T
+ * @template U
+ * @param callable(T): U $f
+ * @return Box<U>
+ */
+function ap(callable $f): Box { throw new \LogicException(); }
+
+/**
+ * @template U
+ * @param callable(): U $f
+ * @return Box<U>
+ */
+function make(callable $f): Box { return new Box($f()); }
+
+/**
+ * @template T
+ * @template U of string
+ */
+final class SMapper {
+    /**
+     * @param T $v
+     * @param callable(T): U $f
+     */
+    public function __construct(public mixed $v, public mixed $f) {}
+}
+
 /** @param Box<string> $b */
 function takes(Box $b): void {}
 /** @param Box<'a'> $b */
@@ -119,6 +155,18 @@ function takesKL(KBox $b): void {}
 function takesU(UBox $b): void {}
 /** @param 'a' $a */
 function takesLitA(string $a): void {}
+/** @param Box<'abc'> $b */
+function takesAbc(Box $b): void {}
+/** @param Box<array{k: 'abc'}> $b */
+function takesKeyedAbc(Box $b): void {}
+/** @param Box<array{mixed, string}> $b */
+function takesMixedPair(Box $b): void {}
+/** @param Box<int<0, max>> $b */
+function takesNat(Box $b): void {}
+/** @param SMapper<string, string> $m */
+function takesSM(SMapper $m): void {}
+/** @param Box<array{f: \Closure(string): int}> $b */
+function takesFnShape(Box $b): void {}
 
 /**
  * @param Box<'x'> $bx
@@ -170,6 +218,32 @@ function atNew(string $ne, string $s): void
     takesK(new KBox('abc'));
     takesK(new KBox($ne));
     takesKL(new KBox(strtolower($s))); // want P2103 "KBox<string> given"
+}
+
+/**
+ * @param list<int> $xs
+ * @param \Closure('a'): int $f
+ */
+function throughCallables(array $xs, \Closure $f): void
+{
+    // A type parameter decided through a callable whose parameter holds
+    // another one already decided is left as it was: PHPStan infers it
+    // with that parameter still a type parameter, and keeps what came of
+    // it as the argument gave it.
+    takesAbc(apply('abc', fn($x) => $x));
+    takesKeyedAbc(apply('abc', fn($x) => ['k' => $x]));
+    takes(apply('abc', fn($x) => $x)); // want P2103 "Box<'abc'> given"
+    takesSM(new SMapper('abc', fn($x) => $x));
+    // Where the callable's parameter holds nothing decided, it is
+    // generalised as any other, and a type parameter nothing decided
+    // inside it is its bound.
+    takes(make(fn() => 'lit'));
+    takesMixedPair(ap(fn($x) => [$x, 'x']));
+    // A callable's parameters are generalised too, inside a shape.
+    takesFnShape(wrap(['f' => $f]));
+    // A range open at one end is no constant and is kept.
+    takesNat(new Box(count($xs)));
+    takesInt(new Box(count($xs))); // want P2103 "Box<int<0, max>> given"
 }
 
 /** @template T of int */
