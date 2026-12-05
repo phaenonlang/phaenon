@@ -133,8 +133,8 @@ func TestPHPStanParity(t *testing.T) {
 	}
 	// allowAt is allowIn for the lines named and no other: PHPStan sees
 	// there, under that identifier, a mistake the checker reports on
-	// another line. A line listed that PHPStan does not report so fails
-	// the run.
+	// another line, or claims there what php does not bear out. A line
+	// listed that PHPStan does not report so fails the run.
 	allowAt := map[string]map[string][]int{
 		// The file's findings are overrides whose native types are apart.
 		// The emitter rewrites those of the overriding method until they
@@ -200,6 +200,20 @@ func TestPHPStanParity(t *testing.T) {
 		// settype() only where PHP's type of the value keeps it
 		// (settypeKeeps).
 		"truthiness-of-a-documented-type.phn": {"ternary.alwaysTrue": {986}},
+		// Claims of PHPStan's that php does not bear out. A single integer
+		// less a range open below, or open above from below 0, is all up
+		// to that integer to PHPStan's integerRangeMath: `5 - $d` of a
+		// `$d = -count($xs)` is int<min, 5> to it, so `> 5` is always false
+		// and `<= 5` always true, where php gives 8 for three entries
+		// (410, 411; 413 of `5 - (count($xs) - 3)`, 8 for an empty list;
+		// 417 of `-=`).
+		// PHPStan types the decrement of a nullable int as an int, where
+		// php leaves the null as it is: each test of null after
+		// `$this->left--;` and `self::$shared--;` is impossible to it, and
+		// php finds the property null where it was (506, 507, 508, 512,
+		// 513).
+		"int-range-arithmetic.phn": {"greater.alwaysFalse": {410, 413, 417}, "smallerOrEqual.alwaysTrue": {411},
+			"identical.alwaysFalse": {506, 507, 513}, "notIdentical.alwaysTrue": {508, 512}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
@@ -601,6 +615,11 @@ var checkerAlone = map[string][]struct {
 	},
 	"shapes-held.phn": {{P2103, []int{137, 499, 505}, notToldApartYet, "a general array and longer tuples given as variables their functions name several times: " +
 		"the proof is the parameter's only occurrence"}},
+	"int-range-arithmetic.phn": {
+		{P2402, []int{437, 441}, notToldApartYet, "the counter of a for loop counting down, after the loop: what its failing condition leaves of it, " +
+			"int<min, -1> and int<min, 0>, which PHPStan joins with the value the counter started with, an int. The loop's flow is no proof"},
+		{P2401, []int{437, 441}, notToldApartYet, "the same, the code under the test"},
+	},
 	"untouched.phn": {
 		{P2402, []int{197}, notToldApartYet, "is_float() on a power to -1, a float always; PHPStan has a benevolent (float|int) there and says nothing"},
 		{P2301, []int{271, 272}, notToldApartYet, "`**` on a string parameter named twice, where PHPStan learns nothing between the two: the price of proving by the only occurrence"},
