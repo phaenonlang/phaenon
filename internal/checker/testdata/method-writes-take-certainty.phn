@@ -1,0 +1,526 @@
+// A call of a method on the same object or class, `$this->m()`, `self::m()`,
+// `static::m()`, `parent::m()`, takes away what the flow had decided of each
+// property the method's body writes, or the body of a method it calls on the
+// same object or class: a test of it is no longer decided by what was
+// assigned or tested before the call. The lines without a `want` below are
+// claims made before this rule, each untrue of PHP: the method changes the
+// value. A property the method does not write keeps what was decided of it,
+// and so does one a method of another object writes.
+namespace App;
+
+final class Parser
+{
+    private int $currentLineNb = -1;
+    private int $lines = 0;
+    private int $kept = 0;
+
+    public function parse(): int
+    {
+        $this->currentLineNb = -1;
+        $this->kept = 1;
+        $found = 0;
+        while ($this->moveToNextLine()) {
+            if (0 === $this->currentLineNb) { // was: always false; moveToNextLine() steps it
+                $found++;
+            }
+            if (0 === $this->kept) { // want P2305
+                $found--;
+            }
+        }
+        return $found;
+    }
+
+    private function moveToNextLine(): bool
+    {
+        ++$this->currentLineNb;
+        return $this->currentLineNb < $this->lines + 3;
+    }
+}
+
+final class UrlMatcher
+{
+    /** @var list<string> */
+    private array $allow = [];
+    /** @var list<string> */
+    private array $other = [];
+
+    public function match(string $path): string
+    {
+        $this->allow = $this->other = [];
+        $ret = $this->matchCollection($path);
+        if ($ret !== '') {
+            return $ret;
+        }
+        if ($this->allow) { // was: always false; matchCollection() appends to it
+            return 'method not allowed'; // was: unreachable
+        }
+        if ($this->other) { return 'other'; } // want P2402, P2401
+        return '';
+    }
+
+    private function matchCollection(string $path): string
+    {
+        if ($path === '/post') {
+            $this->allow[] = 'POST';
+        }
+        return '';
+    }
+}
+
+// Through the methods a method calls, a recursion among them included.
+final class Loader
+{
+    private ?string $name = null;
+    private bool $loaded = false;
+
+    public function name(): string
+    {
+        $this->loaded = false;
+        if ($this->load(2)) {
+            if (!$this->loaded) { // was: always true; finish() sets it
+                return '';
+            }
+        }
+        return $this->name ?? '';
+    }
+
+    private function load(int $depth): bool
+    {
+        return $depth > 0 ? $this->again($depth - 1) : $this->finish();
+    }
+
+    private function again(int $depth): bool
+    {
+        return $this->load($depth);
+    }
+
+    private function finish(): bool
+    {
+        $this->loaded = true;
+        $this->name = 'x';
+        return true;
+    }
+}
+
+// A static property, through static:: and self::.
+final class Counter
+{
+    /** @var list<int> */
+    private static array $seen = [];
+    private static bool $done = false;
+
+    public static function run(): int
+    {
+        self::$seen = [];
+        self::$done = false;
+        if (static::visit(1)) {
+            if (!self::$seen) { // was: always true, the next line unreachable; visit() appends to it
+                return 0;
+            }
+            if (self::$done) { return 2; } // want P2402, P2401
+        }
+        if (self::close()) {
+            return self::$done ? 3 : 4; // was: always false; close() sets it
+        }
+        return 1;
+    }
+
+    private static function visit(int $n): bool
+    {
+        self::$seen[] = $n;
+        return true;
+    }
+
+    private static function close(): bool
+    {
+        [self::$done] = [true];
+        return true;
+    }
+}
+
+// parent:: runs a method that calls one the class overrides.
+abstract class Handler
+{
+    public function destroy(string $id): bool
+    {
+        return $this->doDestroy($id);
+    }
+
+    abstract protected function doDestroy(string $id): bool;
+}
+
+final class StrictHandler extends Handler
+{
+    private bool $doDestroy = false;
+
+    public function destroy(string $id): bool
+    {
+        $this->doDestroy = true;
+        $destroyed = parent::destroy($id);
+        return $this->doDestroy ? true : $destroyed; // was: always true; doDestroy() clears it
+    }
+
+    protected function doDestroy(string $id): bool
+    {
+        $this->doDestroy = false;
+        return $id !== '';
+    }
+}
+
+// A trait's body runs in every class using it: Walker's own advance()
+// steps the property.
+trait Steps
+{
+    private int $step = 0;
+
+    public function run(): int
+    {
+        $this->step = 0;
+        if ($this->advance()) {
+            if ($this->step === 1) { // was: always false; Walker::advance() steps it
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    public function advance(): bool
+    {
+        return true;
+    }
+}
+
+final class Walker
+{
+    use Steps;
+
+    public function advance(): bool
+    {
+        ++$this->step;
+        return true;
+    }
+}
+
+final class Idler
+{
+    use Steps;
+}
+
+// A property given by reference, a reference taken, a write under it.
+final class Scanner
+{
+    /** @var array<int, string> */
+    private array $matches = [];
+    private string $buffer = '';
+
+    public function scan(string $s): string
+    {
+        $this->matches = [];
+        if ($this->find($s)) {
+            if (!$this->matches) { // was: always true; preg_match() fills it
+                return '';
+            }
+            return 'found'; // was: unreachable
+        }
+        return '';
+    }
+
+    private function find(string $s): bool
+    {
+        return preg_match('/a+/', $s, $this->matches) === 1;
+    }
+
+    public function flush(): string
+    {
+        $this->buffer = '';
+        if ($this->append('x')) {
+            if ($this->buffer === 'x') { // was: always false; append() writes it through a reference
+                return 'x';
+            }
+        }
+        return $this->buffer;
+    }
+
+    private function append(string $s): bool
+    {
+        $r = &$this->buffer;
+        $r .= $s;
+        return true;
+    }
+}
+
+final class Node
+{
+    public int $value = 0;
+}
+
+final class Tree
+{
+    private Node $node;
+
+    public function __construct()
+    {
+        $this->node = new Node();
+    }
+
+    public function probe(): bool
+    {
+        $this->node->value = 0;
+        if ($this->grow()) {
+            return $this->node->value === 5; // was: always false; grow() replaces the node
+        }
+        return false;
+    }
+
+    private function grow(): bool
+    {
+        $this->node = new Node();
+        $this->node->value = 5;
+        return true;
+    }
+}
+
+// A method of another object writes that object's property: what was
+// decided of $this's stays.
+final class Box
+{
+    /** @var list<int> */
+    public array $items = [];
+
+    public function fill(): bool
+    {
+        $this->items[] = 1;
+        return true;
+    }
+
+    public function count(): int
+    {
+        return \count($this->items);
+    }
+}
+
+final class Holder
+{
+    /** @var list<int> */
+    private array $items = [];
+
+    public function __construct(private Box $box)
+    {
+    }
+
+    public function check(): int
+    {
+        $this->items = [];
+        if ($this->box->fill() && $this->box->count() > 0) {
+            if ($this->items) { return 1; } // want P2402, P2401
+        }
+        if ($this->size() === 0) {
+            return $this->items ? 2 : 3; // want P2402
+        }
+        return 0;
+    }
+
+    private function size(): int
+    {
+        return \count($this->items);
+    }
+}
+
+// A method that writes an array only at offsets of it leaves an array
+// that was not empty not empty: what was decided of that stays.
+final class Collector
+{
+    /** @var list<string> */
+    private array $seen = [];
+
+    public function collect(string $s): int
+    {
+        if ($this->seen) {
+            $this->push($s);
+            if (!$this->seen) { return 0; } // want P2402, P2401
+        }
+        $this->seen[] = $s;
+        $this->push($s);
+        return $this->seen ? 1 : 2; // want P2402
+    }
+
+    private function push(string $s): bool
+    {
+        $this->seen[] = $s;
+        return true;
+    }
+}
+
+// A generator's body runs when it is iterated, not at the call.
+final class Lines
+{
+    private int $read = 0;
+
+    /** @return \Generator<int, int> */
+    private function each(): \Generator
+    {
+        $this->read = 5;
+        yield 1;
+    }
+
+    public function start(): int
+    {
+        $this->read = 0;
+        $lines = $this->each();
+        if ($this->read === 5) { return 1; } // want P2305
+        return $lines->current() + 10;
+    }
+}
+
+// What a write leaves of the property itself stands: a write under it
+// leaves the object it holds, an array not empty, and an append or sort()
+// a list a list; unset() and array_pop() may empty an array.
+final class Leaf
+{
+    public int $count = 0;
+}
+
+final class Grower
+{
+    private ?Leaf $leaf = null;
+    /** @var list<int> */
+    private array $items = [];
+    /** @var array<string, list<int>> */
+    private array $map = [];
+
+    public function grow(Leaf $leaf): int
+    {
+        $this->items = [1];
+        $this->add(2);
+        if (!$this->items) { return 0; } // want P2402, P2401
+        $this->leaf = $leaf;
+        $this->bump();
+        if ($this->leaf === null) { return 1; } // want P2305
+        $this->map = ['a' => [1]];
+        $this->put();
+        if (!$this->map) { return 2; } // want P2402, P2401
+        $this->items = [3, 1];
+        $this->order();
+        if (!$this->items) { return 3; } // want P2402, P2401
+        $this->drop();
+        if (!$this->map) { // was: always false; drop() empties it
+            return 4;
+        }
+        return 5;
+    }
+
+    public function shrink(): int
+    {
+        $this->items = [1];
+        $this->pop();
+        return $this->items ? 1 : 0; // was: always true; pop() empties it
+    }
+
+    private function add(int $x): bool
+    {
+        $this->items[] = $x;
+        return true;
+    }
+
+    private function bump(): bool
+    {
+        if ($this->leaf !== null) {
+            $this->leaf->count++;
+        }
+        return true;
+    }
+
+    private function put(): bool
+    {
+        $this->map['k'][] = 1;
+        return true;
+    }
+
+    private function order(): bool
+    {
+        sort($this->items);
+        array_push($this->items, 2);
+        return true;
+    }
+
+    private function drop(): bool
+    {
+        unset($this->map['a'], $this->map['k']);
+        return true;
+    }
+
+    private function pop(): bool
+    {
+        array_pop($this->items);
+        return true;
+    }
+}
+
+// A private property is the class's own, and a private method called in
+// the class that declares it is that class's, whatever class the object
+// is of.
+class Owner
+{
+    private int $mark = 0;
+
+    public function stamp(): bool
+    {
+        $this->mark = 5;
+        return $this->check();
+    }
+
+    private function check(): bool
+    {
+        return $this->mark > 0;
+    }
+}
+
+final class Heir extends Owner
+{
+    private int $mark = 0;
+
+    public function run(): int
+    {
+        $this->mark = 0;
+        $this->stamp();
+        if ($this->mark === 5) { return 1; } // want P2305
+        return 0;
+    }
+
+    private function check(): bool
+    {
+        $this->mark = 5;
+        return true;
+    }
+
+    public function checked(): bool
+    {
+        return $this->check();
+    }
+}
+
+// A call whose result an earlier test remembers runs all the same.
+final class Cursor
+{
+    private int $pos = -1;
+    private int $count = 0;
+
+    private function next(): bool
+    {
+        ++$this->pos;
+        $this->count++;
+        return $this->pos < 3;
+    }
+
+    public function scan(): int
+    {
+        if ($this->next()) {
+            $this->count = 0;
+            $this->next();
+            if ($this->count === 1) { // was: always false; next() steps it, its result remembered
+                return 1;
+            }
+        }
+        return 0;
+    }
+}

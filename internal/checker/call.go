@@ -1693,6 +1693,9 @@ func (x *fnCtx) methodCall(e *ast.MethodCall, env *state, expected types.Type) t
 	delete(x.skippedChain, e) // a mark of an earlier pass over a loop: this one decides
 	if key, ok := x.pathKey(e); ok {
 		if t, ok := env.getPath(key); ok {
+			// The method runs all the same, though its result is the one
+			// remembered (methodwrites.go).
+			x.rememberedOwnCall(e, env)
 			return t // narrowed earlier (assertInstanceOf, instanceof, === null)
 		}
 	}
@@ -2031,6 +2034,9 @@ func (x *fnCtx) methodCallOn(e *ast.MethodCall, obj types.Type, env *state, expe
 						env.invalidateUnder(base)
 					}
 				}
+				if v, ok := unparen(e.Object).(*ast.Variable); ok && v.Name == "this" && !e.Args.Closure() {
+					x.ownCallWrote(env, "this", name, cl, meth) // methodwrites.go
+				}
 				out = append(out, ret)
 			}
 		}
@@ -2203,6 +2209,9 @@ func (x *fnCtx) staticCall(e *ast.StaticCall, env *state, expected types.Type) t
 		// the object and the class's static members.
 		if _, isVoid := meth.Return.(types.Void); isVoid || (!meth.Static && strings.EqualFold(meth.Name, "__construct")) {
 			x.forgetOwnScope(env, meth.Class)
+		}
+		if (viaSelf || viaParent) && !e.Args.Closure() {
+			x.ownCallWrote(env, specialClassName(e.Class.(*ast.Name)), name, cl, meth) // methodwrites.go
 		}
 	}
 	t := types.MakeUnion(out...)

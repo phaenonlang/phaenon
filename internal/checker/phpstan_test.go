@@ -225,6 +225,15 @@ func TestPHPStanParity(t *testing.T) {
 		// nothing of an offset's documented type (191, 192), where the
 		// checker has what the test leaves.
 		"offset-tested-keys.phn": {"argument.type": {191, 192, 209, 222, 235, 236}, "return.type": {210, 223, 253}},
+		// A test of a property after a call of a method on the same object
+		// or class that writes it, in its body or in a method it calls:
+		// PHPStan takes a method that returns a value to write nothing and
+		// keeps what it decided before the call. What it claims is untrue
+		// of PHP: the method changes the value, as the comment on each line
+		// says.
+		"method-writes-take-certainty.phn": {"identical.alwaysFalse": {23, 180, 237, 270, 520}, "if.alwaysFalse": {54},
+			"booleanNot.alwaysTrue": {80, 117, 220}, "booleanNot.alwaysFalse": {406}, "ternary.alwaysFalse": {123},
+			"ternary.alwaysTrue": {160, 416}, "deadCode.unreachable": {223}},
 	}
 	// besideExtra are the lines whose findings are all extra checks and on
 	// which PHPStan speaks all the same, under an identifier the lists
