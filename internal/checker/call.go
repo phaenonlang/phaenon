@@ -818,6 +818,10 @@ func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *sta
 				return types.Array{Key: r.Key, Value: v, List: false, NonEmpty: false}
 			}
 		}
+	case "array_column":
+		if t, ok := x.arrayColumnType(args, argType); ok {
+			return t
+		}
 	case "array_values":
 		if sh, ok := argType(0).(types.Shape); ok && len(sh.Entries) == 0 {
 			return sh // nothing to renumber: still []
@@ -1454,6 +1458,193 @@ func (x *fnCtx) filteredValue(callback ast.Expr, value types.Type, env *state) t
 		return info.t
 	}
 	return nil
+}
+
+// arrayColumnType is what array_column() picks out of rows that are
+// arrays, by a column and an index written as literals: the values the
+// rows hold under the column, and the keys PHP stores the index's values
+// under (normaliseKey), an int appended where a row may lack the index,
+// as PHPStan's ArrayColumnHelper has it. A row without the column is
+// passed over, one that holds null under it gives null; a sealed shape
+// lacks the keys it does not name, and a general array holds any key its
+// key type may hold. The result is a list where no index is given, and
+// array{} where no row can hold the column. ok is false where the call
+// says nothing of that kind: an argument spread or left open, a column or
+// an index that is no literal or that is null, a row that may be anything
+// but an array (an object's column is a property), or an index whose value
+// may be one PHP refuses as a key.
+func (x *fnCtx) arrayColumnType(args *ast.ArgList, argType func(int) types.Type) (types.Type, bool) {
+	at, col, idx := -1, -1, -1
+	for i, a := range args.Args {
+		if a.Unpack || a.Placeholder != nil || a.Value == nil {
+			return nil, false
+		}
+		name := ""
+		if a.Name != nil {
+			name = a.Name.Name
+		} else if i < 3 {
+			name = [3]string{"array", "column_key", "index_key"}[i]
+		}
+		switch name {
+		case "array":
+			at = i
+		case "column_key":
+			col = i
+		case "index_key":
+			idx = i
+		default:
+			return nil, false
+		}
+	}
+	if at < 0 || col < 0 {
+		return nil, false
+	}
+	column, ok := literalKey(argType(col))
+	if !ok {
+		return nil, false
+	}
+	var index types.Type
+	if idx >= 0 {
+		if _, null := argType(idx).(types.Null); !null {
+			if index, ok = literalKey(argType(idx)); !ok {
+				return nil, false
+			}
+		}
+	}
+	_, rows, ok := types.IterableKV(argType(at), x.p())
+	if !ok {
+		return nil, false
+	}
+	var values, keys []types.Type
+	for _, row := range types.Members(rows) {
+		v, ok := x.rowValue(row, column)
+		if !ok {
+			return nil, false
+		}
+		if isNeverType(v) {
+			continue // the row is passed over
+		}
+		values = append(values, v)
+		if index == nil {
+			continue
+		}
+		k, ok := x.rowValue(row, index)
+		if !ok {
+			return nil, false
+		}
+		for _, m := range types.Members(k) {
+			switch m.(type) {
+			case types.Int, types.String, types.StringLit, types.Bool, types.BoolLit, types.Float, types.FloatLit, types.Null, types.Never:
+			default:
+				return nil, false // a TypeError, or a key not known
+			}
+		}
+		if !isNeverType(k) {
+			keys = append(keys, normaliseKey(k))
+		}
+		if !x.rowHolds(row, index) {
+			keys = append(keys, types.TInt) // appended
+		}
+	}
+	if len(values) == 0 {
+		return types.Shape{}, true
+	}
+	if index == nil {
+		return types.Array{Key: types.TInt, Value: types.MakeUnion(values...), List: true}, true
+	}
+	return types.Array{Key: types.MakeUnion(keys...), Value: types.MakeUnion(values...)}, true
+}
+
+// literalKey is the key PHP stores for a literal int or string, nil
+// where t is none.
+func literalKey(t types.Type) (types.Type, bool) {
+	switch t := t.(type) {
+	case types.StringLit:
+		return types.StoredKey(t), true
+	case types.Int:
+		if t.Lo == t.Hi {
+			return t, true
+		}
+	}
+	return nil, false
+}
+
+// rowValue is what a row array_column() reads holds under the key, never
+// where it cannot hold it; ok is false for a row that may be anything but
+// an array.
+func (x *fnCtx) rowValue(row, key types.Type) (types.Type, bool) {
+	switch row := row.(type) {
+	case types.Shape:
+		for _, e := range row.Entries {
+			if columnEntryIs(e, key) {
+				return e.Type, true
+			}
+		}
+		if row.Unsealed {
+			return types.TMixed, true
+		}
+		return types.TNever, true
+	case types.Array:
+		if row.Key == nil || row.Value == nil {
+			return nil, false
+		}
+		if mayHoldKey(row.Key, key) {
+			return row.Value, true
+		}
+		return types.TNever, true
+	}
+	return nil, false
+}
+
+// rowHolds reports a row that holds the key for sure: a shape's entry
+// that is not optional.
+func (x *fnCtx) rowHolds(row, key types.Type) bool {
+	if sh, ok := row.(types.Shape); ok {
+		for _, e := range sh.Entries {
+			if columnEntryIs(e, key) {
+				return !e.Optional
+			}
+		}
+	}
+	return false
+}
+
+// columnEntryIs reports the entry stored under key, an int or a string
+// literal as PHP stores it.
+func columnEntryIs(e types.ShapeEntry, key types.Type) bool {
+	switch k := key.(type) {
+	case types.Int:
+		if e.IsInt {
+			return e.IntKey == k.Lo
+		}
+		n, ok := types.IntKey(e.Key)
+		return ok && n == k.Lo
+	case types.StringLit:
+		return !e.IsInt && e.Key == k.V
+	}
+	return false
+}
+
+// mayHoldKey reports a key type of an array that may hold the key: any
+// but ints of another value, and string literals that name another key.
+// A string may hold an int key: PHP stores a string that spells an
+// integer as the int.
+func mayHoldKey(keyType, key types.Type) bool {
+	for _, m := range types.Members(keyType) {
+		switch m := m.(type) {
+		case types.Int:
+			if k, ok := key.(types.Int); ok && m.Lo <= k.Lo && k.Lo <= m.Hi {
+				return true
+			}
+		case types.StringLit:
+			if columnEntryIs(types.ShapeEntry{Key: m.V}, key) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // boundFitting is what PHPStan infers for a type parameter bounded by
