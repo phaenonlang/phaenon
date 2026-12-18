@@ -357,7 +357,8 @@ function array_pad(array $array, int $length, mixed $value): array {}
 
 /**
  * The rows kept whole (a null column) keep their type; a column picked
- * out of rows typed as a general array is mixed, as in PHPStan.
+ * out of rows is mixed here, and typed by the checker where the rows are
+ * arrays and the column and the index are literals (arrayColumnType).
  *
  * @template V
  * @param array<V> $array

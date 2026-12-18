@@ -1,0 +1,19 @@
+namespace App;
+
+// A tuple whose first element is a union, an intersection, a DNF type or
+// another tuple is spaced as any tuple: nothing inside the parentheses but
+// a space after each comma. A DNF type outside a tuple keeps its spelling.
+
+type Rows = list< ( (A&B)|null , string ) >;
+
+final class Gate
+{
+    public const ( int|string,string ) FIRST = [1, 'x'];
+
+    gate(( A | B , string ) $x, ?( A & B,C ) $y): (Admission|GateError,string)
+    {
+        return [$x[0], 'x'];
+    }
+
+    nested(( ( int,string ) , int) $x, (A&B)|null $z): void {}
+}

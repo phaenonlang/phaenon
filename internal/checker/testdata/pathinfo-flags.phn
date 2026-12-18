@@ -1,0 +1,48 @@
+namespace PathinfoFlags;
+
+// pathinfo() with one part asked for, PATHINFO_DIRNAME, _BASENAME,
+// _EXTENSION or _FILENAME, returns that part as a string ('' where the
+// path has none); without flags, or with PATHINFO_ALL, it returns the
+// parts the path has: a directory wherever the path is not empty, an
+// extension where it has one. Flags not known return either. Plain PHP,
+// so that PHPStan reads this file as written.
+
+function extension(string $filename): string
+{
+    return strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+}
+
+function stem(string $filename): string
+{
+    return pathinfo(path: $filename, flags: PATHINFO_FILENAME);
+}
+
+/**
+ * @param non-empty-string $path
+ */
+function directory(string $path): string
+{
+    return pathinfo($path)['dirname'];
+}
+
+function whole(string $path): string
+{
+    $parts = pathinfo($path, PATHINFO_ALL);
+
+    return $parts['basename'] . ($parts['extension'] ?? '');
+}
+
+function emptyPathHasNoDirectory(string $path): string
+{
+    return pathinfo($path)['dirname']; // want P2321
+}
+
+function extensionMayBeMissing(string $path): string
+{
+    return pathinfo($path)['extension']; // want P2321
+}
+
+function flagsNotKnown(string $path, int $flags): string
+{
+    return pathinfo($path, $flags); // want P2202
+}

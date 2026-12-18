@@ -1,0 +1,52 @@
+namespace App;
+
+// A tuple's first element is any type (design/collections.md §2.4): a
+// union, an intersection, a nullable type, a DNF type, a type with
+// arguments, a closure type, another tuple. The tuple erases to `array`,
+// and the docblock spells it as PHPStan's positional shape, the first
+// entry's type as the source wrote it. A DNF type is PHP's and stays.
+
+interface Admission {}
+interface GateError {}
+interface Tagged {}
+
+final class Holder
+{
+    public const (int|string, string) FIRST = [1, 'x'];
+
+    public (Admission&Tagged, string)|null $pair = null;
+
+    public __construct(
+        private readonly ((Admission&Tagged)|null, string) $maybe,
+        public readonly list<(int|string, string)> $rows = [],
+    ) {}
+
+    gate(): (Admission|GateError, string) => [$this->maybe[0] ?? throw new \LogicException(), 'x'];
+
+    maybe(): ?Admission => $this->maybe[0];
+}
+
+function union((int|string, string) $x): int|string => $x[0];
+
+function nullable((?int, string) $x): ?int => $x[0];
+
+function generic((list<int>, string) $x): int => count($x[0]);
+
+function closure((Closure(int): string, int) $x): string => ($x[0])($x[1]);
+
+function returns((Closure(): int|string, int) $x): int|string => ($x[0])();
+
+function nested(((int|string, string), int) $x): string => $x[0][1];
+
+function maybe(?(int|string, string) $x): int|string|null => $x[0] ?? null;
+
+function dnf((Admission&Tagged)|null $x): ?Tagged => $x;
+
+type Rows = list<((Admission&Tagged)|null, string)>;
+
+function aliased(Rows $rows): int => count($rows);
+
+/** @param list<(Admission|GateError, string)> $xs */
+function documented(array $xs): int => count($xs);
+
+function counter(): Closure((int|string, string)...): int => static fn ((int|string, string) ...$ps): int => count($ps);

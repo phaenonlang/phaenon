@@ -1,0 +1,87 @@
+// `$f = function () use (&$f): T { … $f(…) … }`: the assignment is done
+// before any call of the closure can begin, so where nothing else writes
+// $f, the use holds the closure itself whenever the body runs, and a call
+// of it there is a call of the closure, as PHPStan types it. What the body
+// itself writes to $f joins it.
+namespace App;
+
+final class Mailbox
+{
+    /** @var list<string|\Closure(self): ?string> */
+    public array $pending = [];
+}
+
+/**
+ * @param array<mixed> $tree
+ */
+function count(array $tree): int
+{
+    $leaves = 0;
+    $visit = static function (array $branch) use (&$visit, &$leaves): void {
+        foreach ($branch as $child) {
+            ++$leaves;
+            if (\is_array($child)) {
+                $visit($child);
+            }
+        }
+    };
+    $visit($tree);
+
+    return $leaves;
+}
+
+/**
+ * @param array<mixed> $tree
+ */
+function depth(array $tree): int
+{
+    $depth = static function (array $branch) use (&$depth): int {
+        $max = 0;
+        foreach ($branch as $child) {
+            if (\is_array($child)) {
+                $max = max($max, $depth($child));
+            }
+        }
+
+        return $max + 1;
+    };
+
+    return $depth($tree);
+}
+
+final class Feeder
+{
+    public function later(Mailbox $box): void
+    {
+        $step = static function (Mailbox $m) use (&$step): ?string {
+            if ([] === $m->pending) {
+                array_unshift($m->pending, $step);
+
+                return null;
+            }
+
+            return 'next';
+        };
+        $box->pending[] = $step;
+    }
+}
+
+/**
+ * @param array<mixed> $tree
+ */
+function clearedInside(array $tree): int
+{
+    $leaves = 0;
+    $visit = static function (array $branch) use (&$visit, &$leaves): void {
+        foreach ($branch as $child) {
+            ++$leaves;
+            if (\is_array($child)) {
+                $visit($child); // want P2109
+                $visit = null;
+            }
+        }
+    };
+    $visit($tree);
+
+    return $leaves;
+}

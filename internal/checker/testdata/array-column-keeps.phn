@@ -1,0 +1,122 @@
+namespace ArrayColumnKeeps;
+
+// array_column() picks a column out of rows that are arrays: the values
+// the rows hold under it, a row without it passed over and one holding
+// null under it giving null, and with an index the keys PHP stores the
+// index's values under (a numeric string as its int, null as ''), an int
+// appended where a row may lack the index. A sealed shape lacks the keys
+// it does not name, a general array may hold any key its key type may;
+// where no row can hold the column the result is empty. A column or an
+// index that is no literal, and rows that may be objects, whose column is
+// a property, leave the call as the signature types it. Plain PHP, so
+// that PHPStan reads this file as written.
+
+function takesString(string $s): void
+{
+}
+
+/**
+ * @param list<array<string, string>> $rows
+ * @return list<string>
+ */
+function kids(array $rows): array
+{
+    return array_column($rows, 'kid');
+}
+
+/**
+ * @param list<array{id: int, name: string}> $rows
+ * @return array<int, string>
+ */
+function names(array $rows): array
+{
+    return array_column($rows, 'name', 'id');
+}
+
+/**
+ * @param list<array{id: int, tag?: string}> $rows
+ * @return list<string>
+ */
+function optionalColumn(array $rows): array
+{
+    return array_column($rows, 'tag');
+}
+
+/**
+ * @param list<array{id: int, name: string}> $rows
+ * @return array{}
+ */
+function columnNoRowHolds(array $rows): array
+{
+    return array_column($rows, 'nope');
+}
+
+/**
+ * @param list<array{id: '7', name: string}> $rows
+ * @return array<7, string>
+ */
+function numericIndex(array $rows): array
+{
+    return array_column($rows, 'name', 'id');
+}
+
+/**
+ * @param list<array{id: ?int, name: string}> $rows
+ * @return array<''|int, string>
+ */
+function nullIndex(array $rows): array
+{
+    return array_column($rows, 'name', 'id');
+}
+
+/**
+ * @param list<array{id: int}|array{name: string}> $rows
+ * @return list<int>
+ */
+function rowsWithoutTheColumnPassedOver(array $rows): array
+{
+    return array_column($rows, 'id');
+}
+
+/**
+ * @param array<int, array<'a'|'b', int>> $rows
+ * @return list<int>
+ */
+function keyTypeHolds(array $rows): array
+{
+    return array_column(column_key: 'a', array: $rows);
+}
+
+/**
+ * @param list<array{id: int, n: ?int}> $rows
+ * @return list<int>
+ */
+function nullStays(array $rows): array
+{
+    return array_column($rows, 'n'); // want P2202
+}
+
+/**
+ * @param list<array{id?: int, name: string}> $rows
+ * @return array<int, string>
+ */
+function appendedWhereTheIndexIsMissing(array $rows): array
+{
+    return array_column($rows, 'name', 'id');
+}
+
+/**
+ * @param list<array{id: int, name: string}> $rows
+ */
+function columnNotLiteral(array $rows, string $column): void
+{
+    takesString(array_column($rows, $column)); // want P2103 "list given"
+}
+
+/**
+ * @param list<array{id: int, k: list<int>}> $rows
+ */
+function indexPHPRefuses(array $rows): void
+{
+    takesString(array_column($rows, 'id', 'k')); // want P2103 "array given"
+}

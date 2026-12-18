@@ -1,0 +1,102 @@
+namespace TupleFirst;
+
+// A tuple's first element is any type, as its others are (design/
+// collections.md §2.4): a union, an intersection, a nullable type, a DNF
+// type, a type with arguments, a closure type, another tuple. Each is the
+// positional shape whose first entry has that type. A parenthesis without
+// a comma after its first type is PHP's group, and a DNF type means what
+// PHP means by it.
+
+interface A {}
+interface B {}
+interface C {}
+
+final class AB implements A, B {}
+final class OnlyA implements A {}
+final class Cee implements C {}
+
+type Keyed = list<(int|string, string)>;
+
+final class Holder
+{
+    public const (int|string, string) FIRST = [1, 'x'];
+    public (A&B, string)|null $pair = null;
+
+    public __construct(private readonly ((A&B)|null, C) $maybe) {}
+
+    key(): int|string => self::FIRST[0];
+
+    maybe(): ?A => $this->maybe[0];
+
+    set(OnlyA $a): void {
+        $this->pair = [new AB(), 'x'];
+        $this->pair = [$a, 'x']; // want P2201
+    }
+}
+
+function union((int|string, string) $x): int|string => $x[0];
+
+function intersection((A&B, string) $x): B => $x[0];
+
+function nullable((?int, string) $x): int => $x[0] ?? 0;
+
+function dnf(((A&B)|null, C) $x): ?A => $x[0];
+
+function generic((list<int>, string) $x): int => count($x[0]);
+
+function closure((Closure(int): string, int) $x): string => ($x[0])($x[1]);
+
+function nested(((int|string, string), int) $x): string => $x[0][1];
+
+function listed(list<(int|string, string)> $xs): int => count($xs);
+
+function maybe(?(int|string, string) $x): int|string|null => $x[0] ?? null;
+
+function aliased(Keyed $xs): int => count($xs);
+
+/** @param list<(A&B, string)> $xs */
+function documented(array $xs): int => count($xs);
+
+function made(bool $b): (int|string, string) {
+    if ($b) {
+        return [1.5, 'x']; // want P2202
+    }
+    return ['k', 'x'];
+}
+
+function takesInt(int $i): void {}
+
+function group((A&B)|null $x): ?B => $x;
+
+function groupOr((A&B)|C $x): A|C => $x;
+
+function calls(OnlyA $a, Cee $c): void {
+    union([1, 'x']);
+    union(['k', 'x']);
+    union([1.5, 'x']); // want P2103
+    takesInt(union([1, 'x'])); // want P2103
+    intersection([new AB(), 'x']);
+    intersection([$a, 'x']); // want P2103
+    nullable([null, 'x']);
+    dnf([null, $c]);
+    dnf([new AB(), $c]);
+    dnf([$a, $c]); // want P2103
+    generic([[1, 2], 'x']);
+    closure([fn (int $i): string => (string) $i, 1]);
+    closure([fn (string $s): string => $s, 1]); // want P2103
+    nested([[1, 'a'], 2]);
+    nested([[1.5, 'a'], 2]); // want P2103
+    listed([[1, 'a'], ['b', 'c']]);
+    listed([[true, 'a']]); // want P2103
+    maybe(null);
+    aliased([[1, 'a']]);
+    documented([[new AB(), 'a']]);
+    documented([[$a, 'a']]); // want P2103
+    group(null);
+    group(new AB());
+    group($a); // want P2103
+    groupOr($c);
+    groupOr($a); // want P2103
+    new Holder([null, $c]);
+    new Holder([$a, $c]); // want P2103
+}

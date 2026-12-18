@@ -343,7 +343,7 @@ a declared `array` that has no element type and inherits none → `array<mixed>`
 and a method named after a modifier, `var`, `const`, `Closure`, `function` or `fn` keep
 `function`; it drops a constant's `public` (`public const` → `const`) and `public` before an
 asymmetric visibility (`public private(set)` → `private(set)`); `--keep-public` keeps all three. A tag is lifted only when its type has a Phaenon
-spelling and erases to the type PHP already saw — the generated `.php` keeps the same signatures —
+spelling, which the parser reads back, and erases to the type PHP already saw — the generated `.php` keeps the same signatures —
 and every tag left in place is reported with the reason (`--keep-docblocks` skips the lift).
 "Erases" includes the override-erasure rule: a method that implements a generic signature compiles
 with its parameters widened to the implemented method's types, so `@param T $aggregate` over

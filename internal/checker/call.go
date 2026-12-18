@@ -125,6 +125,55 @@ func isStubFile(f *program.File) bool {
 	return f != nil && strings.HasPrefix(f.Path, "<stub>/")
 }
 
+// readsExtraArgs says whether the callee of sig is a function or method of
+// user code whose own body calls func_get_args(), func_get_arg() or
+// func_num_args(): PHP passes a user function every argument it is given,
+// so such a function takes more arguments than it declares, and PHPStan
+// takes it as variadic. A call in a closure, an arrow function or a class
+// declared in the body reads that one's arguments, and does not count. A
+// function of PHP's own refuses an argument too many whatever it is.
+func (x *fnCtx) readsExtraArgs(sig *signature) bool {
+	var decl ast.Node
+	var body []ast.Stmt
+	switch {
+	case sig.fn != nil && sig.fn.Decl != nil && !isStubFile(sig.fn.File):
+		decl, body = sig.fn.Decl, sig.fn.Decl.Body
+	case sig.meth != nil && sig.meth.Decl != nil && sig.meth.Decl.HasBody && !isStubFile(sig.meth.Class.File):
+		decl, body = sig.meth.Decl, sig.meth.Decl.Body
+	default:
+		return false
+	}
+	if reads, ok := x.c.readsArgs[decl]; ok {
+		return reads
+	}
+	reads := false
+	for _, st := range body {
+		ast.InspectScope(st, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.Closure, *ast.ArrowFunc, *ast.FunctionDecl:
+				return false
+			case *ast.Call:
+				if name, ok := n.Callee.(*ast.Name); ok && len(name.Parts) == 1 &&
+					(name.Kind == ast.NameUnqualified || name.Kind == ast.NameFullyQualified) {
+					switch strings.ToLower(name.Parts[0]) {
+					case "func_get_args", "func_get_arg", "func_num_args":
+						reads = true
+					}
+				}
+			}
+			return !reads
+		})
+		if reads {
+			break
+		}
+	}
+	if x.c.readsArgs == nil {
+		x.c.readsArgs = map[ast.Node]bool{}
+	}
+	x.c.readsArgs[decl] = reads
+	return reads
+}
+
 // ------------------------------------------------------------------ function calls
 
 func (x *fnCtx) call(e *ast.Call, env *state, expected types.Type) types.Type {
@@ -828,6 +877,10 @@ func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *sta
 				// (ARRAY_FILTER_USE_KEY) binds V to the key type as well.
 				return types.Array{Key: r.Key, Value: a.Value, List: false, NonEmpty: false}
 			}
+		}
+	case "array_column":
+		if t, ok := x.arrayColumnType(args, argType); ok {
+			return t
 		}
 	case "array_values":
 		if sh, ok := argType(0).(types.Shape); ok && len(sh.Entries) == 0 {
@@ -2535,6 +2588,193 @@ func mayBeStringable(m types.Type, h types.Hierarchy) bool {
 	return false
 }
 
+// arrayColumnType is what array_column() picks out of rows that are
+// arrays, by a column and an index written as literals: the values the
+// rows hold under the column, and the keys PHP stores the index's values
+// under (normaliseKey), an int appended where a row may lack the index,
+// as PHPStan's ArrayColumnHelper has it. A row without the column is
+// passed over, one that holds null under it gives null; a sealed shape
+// lacks the keys it does not name, and a general array holds any key its
+// key type may hold. The result is a list where no index is given, and
+// array{} where no row can hold the column. ok is false where the call
+// says nothing of that kind: an argument spread or left open, a column or
+// an index that is no literal or that is null, a row that may be anything
+// but an array (an object's column is a property), or an index whose value
+// may be one PHP refuses as a key.
+func (x *fnCtx) arrayColumnType(args *ast.ArgList, argType func(int) types.Type) (types.Type, bool) {
+	at, col, idx := -1, -1, -1
+	for i, a := range args.Args {
+		if a.Unpack || a.Placeholder != nil || a.Value == nil {
+			return nil, false
+		}
+		name := ""
+		if a.Name != nil {
+			name = a.Name.Name
+		} else if i < 3 {
+			name = [3]string{"array", "column_key", "index_key"}[i]
+		}
+		switch name {
+		case "array":
+			at = i
+		case "column_key":
+			col = i
+		case "index_key":
+			idx = i
+		default:
+			return nil, false
+		}
+	}
+	if at < 0 || col < 0 {
+		return nil, false
+	}
+	column, ok := literalKey(argType(col))
+	if !ok {
+		return nil, false
+	}
+	var index types.Type
+	if idx >= 0 {
+		if _, null := argType(idx).(types.Null); !null {
+			if index, ok = literalKey(argType(idx)); !ok {
+				return nil, false
+			}
+		}
+	}
+	_, rows, ok := types.IterableKV(argType(at), x.p())
+	if !ok {
+		return nil, false
+	}
+	var values, keys []types.Type
+	for _, row := range types.Members(rows) {
+		v, ok := x.rowValue(row, column)
+		if !ok {
+			return nil, false
+		}
+		if isNeverType(v) {
+			continue // the row is passed over
+		}
+		values = append(values, v)
+		if index == nil {
+			continue
+		}
+		k, ok := x.rowValue(row, index)
+		if !ok {
+			return nil, false
+		}
+		for _, m := range types.Members(k) {
+			switch m.(type) {
+			case types.Int, types.String, types.StringLit, types.Bool, types.BoolLit, types.Float, types.FloatLit, types.Null, types.Never:
+			default:
+				return nil, false // a TypeError, or a key not known
+			}
+		}
+		if !isNeverType(k) {
+			keys = append(keys, normaliseKey(k))
+		}
+		if !x.rowHolds(row, index) {
+			keys = append(keys, types.TInt) // appended
+		}
+	}
+	if len(values) == 0 {
+		return types.Shape{}, true
+	}
+	if index == nil {
+		return types.Array{Key: types.TInt, Value: types.MakeUnion(values...), List: true}, true
+	}
+	return types.Array{Key: types.MakeUnion(keys...), Value: types.MakeUnion(values...)}, true
+}
+
+// literalKey is the key PHP stores for a literal int or string, nil
+// where t is none.
+func literalKey(t types.Type) (types.Type, bool) {
+	switch t := t.(type) {
+	case types.StringLit:
+		return types.StoredKey(t), true
+	case types.Int:
+		if t.Lo == t.Hi {
+			return t, true
+		}
+	}
+	return nil, false
+}
+
+// rowValue is what a row array_column() reads holds under the key, never
+// where it cannot hold it; ok is false for a row that may be anything but
+// an array.
+func (x *fnCtx) rowValue(row, key types.Type) (types.Type, bool) {
+	switch row := row.(type) {
+	case types.Shape:
+		for _, e := range row.Entries {
+			if columnEntryIs(e, key) {
+				return e.Type, true
+			}
+		}
+		if row.Unsealed {
+			return types.TMixed, true
+		}
+		return types.TNever, true
+	case types.Array:
+		if row.Key == nil || row.Value == nil {
+			return nil, false
+		}
+		if mayHoldKey(row.Key, key) {
+			return row.Value, true
+		}
+		return types.TNever, true
+	}
+	return nil, false
+}
+
+// rowHolds reports a row that holds the key for sure: a shape's entry
+// that is not optional.
+func (x *fnCtx) rowHolds(row, key types.Type) bool {
+	if sh, ok := row.(types.Shape); ok {
+		for _, e := range sh.Entries {
+			if columnEntryIs(e, key) {
+				return !e.Optional
+			}
+		}
+	}
+	return false
+}
+
+// columnEntryIs reports the entry stored under key, an int or a string
+// literal as PHP stores it.
+func columnEntryIs(e types.ShapeEntry, key types.Type) bool {
+	switch k := key.(type) {
+	case types.Int:
+		if e.IsInt {
+			return e.IntKey == k.Lo
+		}
+		n, ok := types.IntKey(e.Key)
+		return ok && n == k.Lo
+	case types.StringLit:
+		return !e.IsInt && e.Key == k.V
+	}
+	return false
+}
+
+// mayHoldKey reports a key type of an array that may hold the key: any
+// but ints of another value, and string literals that name another key.
+// A string may hold an int key: PHP stores a string that spells an
+// integer as the int.
+func mayHoldKey(keyType, key types.Type) bool {
+	for _, m := range types.Members(keyType) {
+		switch m := m.(type) {
+		case types.Int:
+			if k, ok := key.(types.Int); ok && m.Lo <= k.Lo && k.Lo <= m.Hi {
+				return true
+			}
+		case types.StringLit:
+			if columnEntryIs(types.ShapeEntry{Key: m.V}, key) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 // boundFitting is what PHPStan infers for a type parameter bounded by
 // bound from a benevolent union v its bound does not take whole: the
 // members it takes, int of `(int|float)` for `T of int`. nil where v is
@@ -3055,7 +3295,7 @@ func (x *fnCtx) mayBeReferenced(e ast.Expr) {
 
 func (x *fnCtx) methodCall(e *ast.MethodCall, env *state, expected types.Type) types.Type {
 	defer x.unresolvedCall(e.S, e.Args)
-	delete(x.skippedChain, e) // a mark of an earlier pass over a loop: this one decides
+	x.forgetChainMarks(e)
 	if key, ok := x.pathKey(e); ok {
 		if t, ok := env.getPath(key); ok {
 			// The method runs all the same, though its result is the one
@@ -4837,7 +5077,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 				p = sig.params[len(sig.params)-1]
 			}
 			if p == nil {
-				if !unpacked && !partial {
+				if !unpacked && !partial && !x.readsExtraArgs(sig) {
 					x.report(a.S, P2102, "%s expects %d argument%s, %d given", sig.name, len(sig.params), plural(len(sig.params)), len(args.Args))
 				}
 				x.expr(a.Value, env, nil)

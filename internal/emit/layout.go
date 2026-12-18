@@ -177,6 +177,12 @@ func (e *emitter) exprBody(fn function, sigEnd, closeParen int, declIndent strin
 	kw := ""
 	if ret {
 		kw = "return "
+		// The type of a `new` or a call with explicit type arguments, which
+		// the block's return can carry for PHPStan (explicit.go), unless an
+		// ignore comment on its lines may be there for its return.type.
+		if t := e.explicitType(b.Expr); t != "" && !e.ignoredOnLines(exprStart, b.Semi.End) {
+			kw = "/** @var " + t + " */\n" + bodyIndent + kw
+		}
 	}
 	open := "\n" + declIndent + "{"
 	if e.startsLine(toks[closeParen].Start) {

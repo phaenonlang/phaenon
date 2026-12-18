@@ -229,6 +229,10 @@ type Checker struct {
 	// parameter list (mixed, a callable or a Closure without a signature,
 	// a string, an array), which may take any argument by reference.
 	unknownCallee map[*ast.Call]bool
+	// readsArgs says, per declaration of a function or method, whether its
+	// body reads the arguments it is given beyond its parameters
+	// (readsExtraArgs).
+	readsArgs map[ast.Node]bool
 	// inits and initClasses are what the readonly pass reads (readonly.go):
 	// the properties of $this each method body certainly assigns before it
 	// returns, and the classes checked, in order.
@@ -593,6 +597,7 @@ func (c *Checker) Check() []Diagnostic {
 		}
 		c.report(pr.Span, code, "%s", pr.Msg)
 	}
+	c.settleExplicit()
 	// The comments first, the extra checks after them: a comment that
 	// silences an extra check has silenced a finding of this program, and
 	// is held to it with the extra checks off as with them on.
@@ -609,6 +614,49 @@ func (c *Checker) Check() []Diagnostic {
 		return a.Col < b.Col
 	})
 	return c.diags
+}
+
+// settleExplicit takes the type away from each `new` or call written with
+// explicit type arguments (program.File.Explicit) that holds a finding of
+// severity error, a type argument the checker refused or an argument that
+// does not fit one: the emitter then writes no @var for it, which would
+// say to PHPStan what the checker did not take. It runs before the ignore
+// comments and the extra checks are settled, so that the outputs do not
+// depend on the switch, and reads errors alone, which the options of a
+// check (deprecations) do not add: phn build and the language server's
+// build on save write the same file.
+func (c *Checker) settleExplicit() {
+	for _, f := range c.p.CheckedFiles() {
+		if len(f.Explicit) == 0 {
+			continue
+		}
+		type pos struct{ line, col int }
+		var errs []pos
+		for _, d := range c.diags {
+			if d.File == f.Path && d.Severity == Error {
+				errs = append(errs, pos{d.Line, d.Col})
+			}
+		}
+		if len(errs) == 0 {
+			continue
+		}
+		before := func(a, b pos) bool { return a.line < b.line || a.line == b.line && a.col < b.col }
+		for e, t := range f.Explicit {
+			if t == nil {
+				continue
+			}
+			s := e.Span()
+			var from, to pos
+			from.line, from.col = f.Position(s.Start)
+			to.line, to.col = f.Position(s.End)
+			for _, d := range errs {
+				if !before(d, from) && before(d, to) {
+					f.Explicit[e] = nil
+					break
+				}
+			}
+		}
+	}
 }
 
 // settleExtraChecks is the last word on the extra checks, once every
@@ -968,6 +1016,13 @@ type fnCtx struct {
 	res        *program.Resolver
 	byRef      map[string]bool
 	arrow      bool
+	// holdsItself is the closure literal assigned to a variable its own
+	// use clause takes by reference, by the variable, where that use
+	// holds the closure itself whenever it runs (holdsItself).
+	holdsItself map[*ast.Closure]string
+	// selfRefs indexes the body for closureHoldsItself once it is asked.
+	selfRefs     *selfRefs
+	selfRefsDone bool
 	// method/function being checked (for @phpstan-assert, by-ref params)
 	method   *program.Method
 	function *program.Function

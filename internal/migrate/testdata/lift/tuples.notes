@@ -1,0 +1,4 @@
+45: kept @param ?int|string: it is spelled ?int|string, which does not parse: unexpected token "|" (|) after the type
+53: kept @template T: the bound ?\Countable|\Stringable is spelled ?\Countable|\Stringable, which does not parse: unexpected token "|" (|) after the type
+54: kept @param T: it mentions a type parameter that stayed in the docblock
+55: kept @return T: the declaration has no return type to refine

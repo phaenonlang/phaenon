@@ -138,9 +138,9 @@ func (l *lifter) decideAlias(c *program.Class, name string, visiting map[string]
 			}
 		}
 	}
-	text, ok := renderType(tag.Type, true)
-	if !ok {
-		return aliasDecision{why: "no Phaenon spelling for it"}
+	text, refused := spelling(tag.Type, true)
+	if text == "" {
+		return aliasDecision{why: itsSpelling(refused)}
 	}
 	return aliasDecision{text: text}
 }
