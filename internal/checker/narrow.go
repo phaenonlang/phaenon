@@ -1661,15 +1661,16 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 			}
 			x.excluded(els, target, other)
 			if !strict {
-				// == null is truthiness-like, to PHP's type too; of a value
-				// of a type parameter, PHPStan takes the falsy values from
-				// its native type where it does not hold, not the truthy
-				// ones where it holds.
-				x.narrowPathWith(then, target, targetT, types.Falsy, true)
+				// == null is truthiness-like, to PHP's type too, but for a
+				// string: PHP 8 compares null with a string as '', so '0'
+				// is falsy and not == null. Of a value of a type parameter,
+				// PHPStan takes the falsy values from its native type where
+				// it does not hold, not the truthy ones where it holds.
+				x.narrowPathWith(then, target, targetT, looselyNull, true)
 				if hasTypeParam(targetT) {
-					x.narrowPath(els, target, types.Truthy(targetT), false)
+					x.narrowPath(els, target, looselyNotNull(targetT), false)
 				} else {
-					x.narrowPathWith(els, target, targetT, types.Truthy, false)
+					x.narrowPathWith(els, target, targetT, looselyNotNull, false)
 				}
 			}
 		}
@@ -1745,6 +1746,29 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 		return els, then
 	}
 	return then, els
+}
+
+// looselyNull is what of t is == null in PHP 8: its falsy values but a
+// string other than the empty string, which is what null is compared
+// with a string as ('0' == null is false, '0' == false is true).
+func looselyNull(t types.Type) types.Type {
+	return types.Map(types.Falsy(t), func(m types.Type) types.Type {
+		if s, ok := m.(types.StringLit); ok && s.V != "" {
+			return types.TNever
+		}
+		return m
+	})
+}
+
+// looselyNotNull is what of t is != null in PHP 8: its truthy values and
+// the string '0'.
+func looselyNotNull(t types.Type) types.Type {
+	return types.Map(t, func(m types.Type) types.Type {
+		if s, ok := m.(types.StringLit); ok && s.V == "0" {
+			return m
+		}
+		return types.Truthy(m)
+	})
 }
 
 // isCall reports a function, method or static call, parentheses aside.
