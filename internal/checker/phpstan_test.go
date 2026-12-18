@@ -687,6 +687,12 @@ var checkerAlone = map[string][]struct {
 	"param-out-body.phn": {{P2213, []int{905}, artifact, "the end of a body whose last statement a comment follows: php-parser holds the comment " +
 		"as a statement of its own, the body's last, and PHPStan reports the end at the comment's line (allowAt)"}},
 
+	"by-ref-parameter-type.phn": {
+		{P2214, []int{469}, notToldApartYet, "the second write under a variable key on a list of shapes: the key need not be the list's next, so php leaves " +
+			"an array of int keys and no list (array_is_list() is false after finished($tasks, 100)), where PHPStan keeps the list and passes, the id written; " +
+			"the type written is the checker's of a value, no proof that PHPStan has nothing to say"},
+	},
+
 	"kept-conditions.phn": {
 		{P2103, []int{333, 349}, notToldApartYet, "a condition kept in a variable, ended by a write PHPStan does not follow: array_walk_recursive() with a callback " +
 			"that takes the value by reference, array_multisort() on an int key it renumbers. php gives takesStd() an int and a null, PHPStan keeps the stdClass; " +
