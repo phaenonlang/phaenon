@@ -1,0 +1,29 @@
+namespace ArrayFilterOfANamespace;
+
+// A namespace's own array_filter() is called where its name resolves to
+// it: what it returns is what it declares, whatever its callback says.
+
+/**
+ * @param array<mixed> $values
+ * @return array<mixed>
+ */
+function array_filter(array $values, ?callable $callback = null, int $mode = 0): array
+{
+    return $values;
+}
+
+/**
+ * @param array<string, int> $values
+ */
+function takesInts(array $values): void
+{
+}
+
+/**
+ * @param array<string, int|string> $values
+ */
+function filtered(array $values): void
+{
+    takesInts(array_filter($values, \is_int(...))); // want P2103 "takesInts() expects array<string, int>"
+    takesInts(\array_filter($values, \is_int(...)));
+}

@@ -1,0 +1,39 @@
+namespace LooseNull;
+
+// == null holds of the values PHP takes for false but a string other than
+// the empty string: PHP 8 compares null with a string as the empty string,
+// so '0' == null is false, where '0' == false is true.
+
+/**
+ * @param 'x' $x
+ */
+function takesX(string $x): void
+{
+}
+
+/**
+ * @param '0' $zero
+ */
+function takesZero(string $zero): void
+{
+}
+
+/**
+ * @param '0'|'x' $s
+ */
+function zeroIsNotNull(string $s): void
+{
+    if ($s != null) {
+        takesX($s); // want P2103 "expects 'x', '0'|'x' given"
+    }
+}
+
+/**
+ * @param ''|'0' $s
+ */
+function onlyTheEmptyStringIsNull(string $s): void
+{
+    if ($s == null) {
+        takesZero($s); // want P2103 "expects '0', '' given"
+    }
+}

@@ -1661,15 +1661,16 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 			}
 			x.excluded(els, target, other)
 			if !strict {
-				// == null is truthiness-like, to PHP's type too; of a value
-				// of a type parameter, PHPStan takes the falsy values from
-				// its native type where it does not hold, not the truthy
-				// ones where it holds.
-				x.narrowPathWith(then, target, targetT, types.Falsy, true)
+				// == null is truthiness-like, to PHP's type too, but for a
+				// string: PHP 8 compares null with a string as '', so '0'
+				// is falsy and not == null. Of a value of a type parameter,
+				// PHPStan takes the falsy values from its native type where
+				// it does not hold, not the truthy ones where it holds.
+				x.narrowPathWith(then, target, targetT, looselyNull, true)
 				if hasTypeParam(targetT) {
-					x.narrowPath(els, target, types.Truthy(targetT), false)
+					x.narrowPath(els, target, looselyNotNull(targetT), false)
 				} else {
-					x.narrowPathWith(els, target, targetT, types.Truthy, false)
+					x.narrowPathWith(els, target, targetT, looselyNotNull, false)
 				}
 			}
 		}
@@ -1745,6 +1746,29 @@ func (x *fnCtx) comparison(e *ast.Binary, env *state) (then, els *state) {
 		return els, then
 	}
 	return then, els
+}
+
+// looselyNull is what of t is == null in PHP 8: its falsy values but a
+// string other than the empty string, which is what null is compared
+// with a string as ('0' == null is false, '0' == false is true).
+func looselyNull(t types.Type) types.Type {
+	return types.Map(types.Falsy(t), func(m types.Type) types.Type {
+		if s, ok := m.(types.StringLit); ok && s.V != "" {
+			return types.TNever
+		}
+		return m
+	})
+}
+
+// looselyNotNull is what of t is != null in PHP 8: its truthy values and
+// the string '0'.
+func looselyNotNull(t types.Type) types.Type {
+	return types.Map(t, func(m types.Type) types.Type {
+		if s, ok := m.(types.StringLit); ok && s.V == "0" {
+			return m
+		}
+		return types.Truthy(m)
+	})
 }
 
 // isCall reports a function, method or static call, parentheses aside.
@@ -2651,10 +2675,13 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	if !isName || e.Args == nil || len(e.Args.Args) == 0 || e.Args.FirstClassCallable {
 		return nil, nil, false
 	}
-	name := strings.ToLower(n.Parts[len(n.Parts)-1])
 	if len(n.Parts) > 1 && n.Kind != ast.NameFullyQualified {
 		return nil, nil, false
 	}
+	// "" for a function of the project's, `\App\is_int()` or `is_int()` in
+	// a namespace that declares one: no case below is it, and its own
+	// @phpstan-assert, if any, says what it proves.
+	name := x.phpFunction(n)
 	arg := e.Args.Args[0].Value
 	target := predicateTarget(name)
 	if target == nil {

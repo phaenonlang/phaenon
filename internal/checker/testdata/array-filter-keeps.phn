@@ -1,0 +1,442 @@
+namespace ArrayFilterKeeps;
+
+use Countable;
+use GMP;
+use SimpleXMLElement;
+use Stringable;
+use Throwable;
+
+// array_filter() keeps the entries its callback returns a truthy value
+// for, and without a callback the entries whose value is truthy: the
+// result's values are narrowed to what those entries hold, its keys too
+// where the callback is handed them (ARRAY_FILTER_USE_KEY,
+// ARRAY_FILTER_USE_BOTH). A shape is filtered entry by entry: an entry
+// that cannot be kept goes, one that may go becomes optional, and the
+// result stays a list where only its last entries may go. A callback's
+// parameter is read as the entry only where PHP hands it the entry as it
+// is: a variadic parameter holds a list of the arguments, and a parameter
+// declared a scalar type the entry's is not is handed what PHP coerces
+// the entry to (callbacks of PHP's functions are called in coercive
+// mode), so nothing is learnt of the entry there; an object or an array
+// such a type refuses is a TypeError instead, and an object type coerces
+// nothing. Nor is the parameter the entry once the callback writes it.
+// An empty SimpleXMLElement, a GMP or a BcMath\Number of 0 is false, so
+// an entry that may hold one, as an interface may but IteratorAggregate,
+// Throwable, UnitEnum and DateTimeInterface, which no subclass of
+// SimpleXMLElement implements, is kept as handed and may go wherever the
+// callback takes its truth. A callback that holds a reference of any
+// kind concludes nothing. A closure's condition reads its parameters and
+// what it captures, not the scope it is written in, and each call starts
+// from the captured variables alone: what the scope knows of a property
+// or an offset, an earlier call may have changed. The callback captures
+// where it is written, so the call concludes nothing where an argument
+// after it could assign: the array written after it, a mode that is not
+// a constant by its syntax. A condition its types decide, `fn ($v) =>
+// true`, a method declared or documented `true`, `$v === $v` of a value
+// that holds no float, keeps the entry for sure or drops it; '0' is not
+// == null. A callback that names a global constant of the program
+// concludes nothing: the value seen is not the only one the constant may
+// have. Plain PHP, so that PHPStan reads this file as written.
+
+final class Item
+{
+    public function __construct(public readonly string $name)
+    {
+    }
+}
+
+final class Seen
+{
+    public ?string $last = null;
+
+    public function touch(string $value): true
+    {
+        $this->last = $value;
+        return true;
+    }
+}
+
+final class Ledger
+{
+    public function done(): true
+    {
+        return true;
+    }
+}
+
+interface Node
+{
+}
+
+/**
+ * @extends \IteratorAggregate<int, int>
+ */
+interface Collection extends \IteratorAggregate
+{
+}
+
+function takesString(string $s): void
+{
+}
+
+/**
+ * @return array<string, string>
+ */
+function present(?string $a, ?string $b): array
+{
+    return array_filter(['a' => $a, 'b' => $b], static fn (?string $value): bool => null !== $value);
+}
+
+/**
+ * @return array<string, string>
+ */
+function presentWithoutCallback(?string $a, ?string $b): array
+{
+    return array_filter(['a' => $a, 'b' => $b]);
+}
+
+/**
+ * @param array<string, ?string> $in
+ * @return array<string, non-empty-string>
+ */
+function withoutCallback(array $in): array
+{
+    return array_filter($in);
+}
+
+/**
+ * @param array<string, ?string> $in
+ * @return array<string, string>
+ */
+function nullCallback(array $in): array
+{
+    return array_filter($in, null);
+}
+
+/**
+ * @param array<int, int|false|null> $in
+ * @return array<int, int>
+ */
+function falsyInts(array $in): array
+{
+    return array_filter($in);
+}
+
+/**
+ * @return array<string, string>
+ */
+function bothKeyAndValue(mixed $metadata): array
+{
+    return is_array($metadata)
+        ? array_filter($metadata, static fn ($v, $k) => is_string($k) && is_string($v), ARRAY_FILTER_USE_BOTH)
+        : [];
+}
+
+/**
+ * @param array<mixed> $in
+ * @return array<string, mixed>
+ */
+function keysOnly(array $in): array
+{
+    return array_filter($in, static fn ($k) => is_string($k), ARRAY_FILTER_USE_KEY);
+}
+
+/**
+ * @param array<string, ?string> $in
+ * @return array<string, string>
+ */
+function namedArguments(array $in): array
+{
+    return array_filter(mode: 0, array: $in, callback: static fn ($v) => null !== $v);
+}
+
+/**
+ * @param array<string, ?string> $in
+ * @return array<string, string>
+ */
+function closureBody(array $in): array
+{
+    return array_filter($in, static function (?string $v): bool {
+        return null !== $v;
+    });
+}
+
+/**
+ * @param array<string, ?string> $in
+ * @return array<string, string>
+ */
+function captured(array $in, string $x): array
+{
+    return array_filter($in, static function (?string $v) use ($x): bool {
+        return $v === $x;
+    });
+}
+
+/**
+ * @return list<int>
+ */
+function stillAList(int $n): array
+{
+    return array_filter([1, $n]);
+}
+
+/**
+ * @return array{a: string, b?: string}
+ */
+function entryKept(string $a, ?string $b): array
+{
+    return array_filter(['a' => $a, 'b' => $b], static fn (?string $v): bool => null !== $v);
+}
+
+/**
+ * @param array{a: int, b: ?Item, c: string} $s
+ * @return array{a: int}
+ */
+function predicateName(array $s): array
+{
+    return array_filter($s, 'is_int');
+}
+
+/**
+ * @param array{a: int, b: ?Item, c: string} $s
+ * @return array{c: string}
+ */
+function predicateCallable(array $s): array
+{
+    return array_filter($s, is_string(...));
+}
+
+/**
+ * @param array{a: int, b: ?Item, c: string} $s
+ * @return array{b?: Item}
+ */
+function instances(array $s): array
+{
+    return array_filter($s, static fn ($v) => $v instanceof Item);
+}
+
+/**
+ * @return array{x: string}
+ */
+function keyLiteral(string $a, ?string $b): array
+{
+    return array_filter(['x' => $a, 'y' => $b], static fn ($k) => $k === 'x', ARRAY_FILTER_USE_KEY);
+}
+
+/**
+ * @return array{3: int}
+ */
+function keyPredicate(string $a, int $b): array
+{
+    return array_filter(['x' => $a, 3 => $b], 'is_int', ARRAY_FILTER_USE_KEY);
+}
+
+/**
+ * @return array<string, string>
+ */
+function emptyStringsGo(?string $a, ?string $b): array
+{
+    return array_filter(['a' => $a, 'b' => $b], static fn (?string $v): bool => '' !== $v); // want P2202
+}
+
+/**
+ * @return array{a: string, b: string}
+ */
+function entryMayGo(string $a, ?string $b): array
+{
+    return array_filter(['a' => $a, 'b' => $b], static fn (?string $v): bool => null !== $v); // want P2202
+}
+
+function offsetMayGo(?int $m): int
+{
+    $r = array_filter(['a' => $m, 'b' => 1]);
+
+    return $r['a']; // want P2321
+}
+
+/**
+ * @param list<?string> $in
+ * @return list<string>
+ */
+function noLongerAList(array $in): array
+{
+    return array_filter($in, static fn (?string $v): bool => null !== $v); // want P2202
+}
+
+/**
+ * @param array<string, ?string> $in
+ */
+function modeNotConstant(array $in, int $mode): void
+{
+    takesString(array_filter($in, static fn ($v) => null !== $v, $mode)); // want P2103 "array<string, string|null> given"
+}
+
+function variadicParameter(): void
+{
+    takesString(array_filter(['x' => null, 'y' => 'a'], static fn (?string ...$v): bool => null !== $v)); // want P2103 "array<'x'|'y', 'a'|null> given", P2305
+}
+
+/**
+ * @param list<int> $ints
+ */
+function coercedParameter(array $ints): void
+{
+    takesString(array_filter($ints, static fn (float $v): bool => is_float($v))); // want P2103 "array<int, int> given"
+}
+
+/**
+ * @param array<string, ?string> $in
+ */
+function uncapturedVariable(array $in, string $x): void
+{
+    takesString(array_filter($in, static function (?string $v): bool { return $v === $x; })); // want P2008, P2103 "array<string, string|null> given"
+}
+
+function falsyObject(SimpleXMLElement $xml, Item $item): void
+{
+    takesString(array_filter(['x' => $xml, 'i' => $item])); // want P2103 "array{x?: SimpleXMLElement, i: "
+}
+
+/**
+ * @param array<mixed> $in
+ * @return array<Item>
+ */
+function objectParameter(array $in): array
+{
+    return array_filter($in, static fn (object $o): bool => $o instanceof Item); // want P2103 "Closure(object $o): bool given"
+}
+
+/**
+ * @param array<string, Countable> $in
+ * @return array<string, \ArrayObject<int, int>>
+ */
+function interfaceParameter(array $in): array
+{
+    return array_filter($in, static fn (Countable $c): bool => $c instanceof \ArrayObject);
+}
+
+function stringableCoerced(Stringable $s): void
+{
+    takesString(array_filter(['a' => $s], static fn (string $v): bool => $v !== '')); // want P2103 "array{a?: Stringable} given"
+}
+
+function falsyThroughCallback(SimpleXMLElement $xml, Item $item): void
+{
+    takesString(array_filter(['x' => $xml, 'i' => $item], static fn ($v): bool => !empty($v))); // want P2103 "array{x?: SimpleXMLElement, i: ArrayFilterKeeps\Item} given"
+}
+
+function falsyKeptWhenFalse(GMP $n): void
+{
+    takesString(array_filter(['n' => $n], static fn ($v): bool => empty($v))); // want P2103 "array{n?: GMP} given"
+}
+
+function interfaceMayBeFalsy(Node $node, Throwable $e): void
+{
+    takesString(array_filter(['n' => $node, 'e' => $e])); // want P2103 "array{n?: ArrayFilterKeeps\Node, e: Throwable} given"
+}
+
+/**
+ * @param array{a: string, b: string} $s
+ */
+function assignedParameter(array $s): void
+{
+    takesString(array_filter($s, static fn ($v) => ($v = (int) $v) > 0)); // want P2103 "array{a?: string, b?: string} given"
+}
+
+/**
+ * @param array<string, string> $in
+ * @return array<string, string>
+ */
+function assignedParameterKeepsEntries(array $in): array
+{
+    return array_filter($in, static fn ($v) => ($v = (int) $v) > 0);
+}
+
+/**
+ * @param array<string, string> $in
+ */
+function parameterByReference(array $in): void
+{
+    takesString(array_filter($in, static fn ($v) => preg_match('/x/', 'x', $v) === 1 && is_array($v))); // want P2103 "array<string, string> given"
+}
+
+/**
+ * @param array<string, string> $in
+ */
+function parameterAssignedInClosure(array $in): void
+{
+    takesString(array_filter($in, static function ($v) { return ($v = strlen($v)) > 3; })); // want P2103 "array<string, string> given"
+}
+
+/**
+ * @param \IteratorAggregate<int, int> $iterable
+ * @param \Countable&\IteratorAggregate<int, int> $counted
+ */
+function iteratorAggregateIsNoSimpleXmlElement(\IteratorAggregate $iterable, Collection $collection, object $counted, Node $node): void
+{
+    takesString(array_filter(['i' => $iterable, 'c' => $collection, 'k' => $counted, 'n' => $node])); // want P2103 "array{i: IteratorAggregate<int, int>, c: ArrayFilterKeeps\Collection, k: Countable&IteratorAggregate<int, int>, n?: ArrayFilterKeeps\Node} given"
+}
+
+function strictlyComparedTruth(SimpleXMLElement $xml, GMP $n, Item $item): void
+{
+    takesString(array_filter(['x' => $xml, 'n' => $n, 'i' => $item], static fn ($v): bool => empty($v) === false)); // want P2103 "array{x?: SimpleXMLElement, n?: GMP, i: ArrayFilterKeeps\Item} given"
+}
+
+/**
+ * @param array<string, mixed> $in
+ */
+function referenceInAnArray(array $in): void
+{
+    takesString(array_filter($in, static fn ($v) => \call_user_func_array('settype', [&$v, 'int']) && is_int($v))); // want P2103 "array<string, mixed> given"
+}
+
+function writtenAfterTheCallback(): void
+{
+    $x = 'a';
+    takesString(array_filter(callback: static fn ($v) => $v === $x, array: ['k' => ($x = 'b')])); // want P2103 "array<'k', 'b'> given"
+    $y = 'a';
+    takesString(array_filter(['k' => 'b'], static function ($v) use ($y) { return $v === $y; }, ($y = 'b') === 'b' ? 0 : 0)); // want P2103 "array<'k', 'b'> given"
+}
+
+function stateAnEarlierCallChanged(): void
+{
+    $seen = new Seen();
+    $seen->last = 'a';
+    takesString(array_filter(['b', 'b', 'a'], static fn (string $v): bool => $v !== $seen->last && $seen->touch($v))); // want P2103 "array{0?: 'b', 1?: 'b', 2?: 'a'} given"
+}
+
+function decidedByItsType(int $i, Ledger $ledger): void
+{
+    takesString(array_filter(['a' => $i], static fn ($v) => true)); // want P2103 "array{a: int} given"
+    takesString(array_filter(['a' => $i, 'b' => null], static fn ($v) => $v !== null && $ledger->done())); // want P2103 "array{a: int} given"
+    takesString(array_filter(['a' => $i], static fn ($v) => $v === $v)); // want P2103 "array{a: int} given"
+    takesString(array_filter(['a' => $i], static fn ($v) => false)); // want P2103 "array{} given"
+    takesString(array_filter(['a' => $i, 'b' => null], static fn ($v) => $v === null || !$ledger->done())); // want P2103 "array{b: null} given"
+}
+
+function onlyLooksDecided(float $f, string $s): void
+{
+    takesString(array_filter(['a' => $f], static fn ($v) => $v === $v)); // want P2103 "array{a?: float} given"
+    takesString(array_filter(['a' => $s], static fn ($v) => strlen($v) > 0)); // want P2103 "array{a?: non-empty-string} given"
+}
+
+function looselyNull(): void
+{
+    takesString(array_filter(['e' => '0', 'f' => '', 'g' => null], static fn ($v) => $v == null)); // want P2103 "array{f: '', g: null} given"
+    takesString(array_filter(['e' => '0', 'f' => '', 'g' => null], static fn ($v) => $v != null)); // want P2103 "array{e: '0'} given"
+}
+
+const FILTER_ALLOWED = ['a', 'b'];
+define('ArrayFilterKeeps\FILTER_FLOOR', 2);
+
+final class Floors
+{
+    public const LOW = 2;
+}
+
+function programConstants(): void
+{
+    takesString(array_filter(['a' => 1, 'b' => 3], static fn ($v) => $v > FILTER_FLOOR)); // want P2103 "array{a?: 1, b?: 3} given"
+    takesString(array_filter(['a' => 'a', 'b' => 'c'], static fn ($v) => in_array($v, FILTER_ALLOWED, true))); // want P2103 "array{a?: 'a', b?: 'c'} given"
+    takesString(array_filter(['a' => 1, 'b' => 3], static fn ($v) => $v > Floors::LOW)); // want P2103 "array{b: 3} given"
+}
