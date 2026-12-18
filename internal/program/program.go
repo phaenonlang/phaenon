@@ -969,6 +969,15 @@ type File struct {
 	// Tests holds the PHP test of each checked withdrawn `is`, `as` and
 	// `as?`, by its node (an *ast.IsExpr or *ast.AsExpr).
 	Tests map[ast.Expr]*Test
+	// Explicit holds the type the checker gave each checked `new`, call,
+	// method call and static call written with explicit type arguments
+	// (`new Box<string>(…)`), by its node. The emitter erases the
+	// arguments and says the type to PHPStan in a @var where PHPStan
+	// reads one (design/generics.md §3.4). A nil type is one the checker
+	// does not vouch for: two passes over the expression gave it two
+	// types, or a finding of severity error lies inside it, a type
+	// argument it refused among them.
+	Explicit map[ast.Expr]types.Type
 	// Scopes maps statement ranges to the namespace scope in force there.
 	Scopes  []ScopedRange
 	lines   []int
