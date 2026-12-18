@@ -36,3 +36,29 @@ func TestShape(t *testing.T) {
 		t.Errorf("printing the printed text changed it:\n%s", File(again))
 	}
 }
+
+// TestTupleFirstElement pins the printing of a tuple whose first element
+// is a union, an intersection, a DNF type, a nullable type or another
+// tuple (design/collections.md §2.4), beside PHP's DNF types, which keep
+// their parentheses; printing the printed text again changes nothing.
+func TestTupleFirstElement(t *testing.T) {
+	src := "type Rows = list< ( (A&B)|null , string ) >;\n" +
+		"function f(( int|string,string ) $a, ?( A & B,C ) $b, ((int, string), int) $c, (?int, string) $d, (A&B)|null $e): (Admission | GateError, string) {}\n"
+	want := "type Rows = list<((A&B)|null, string)>;\n\n" +
+		"function f((int|string, string) $a, ?(A&B, C) $b, ((int, string), int) $c, (?int, string) $d, (A&B)|null $e): (Admission|GateError, string)\n{\n}\n"
+	f, err := parser.Parse([]byte(src), lexer.ModePhaenon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := File(f)
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	again, err := parser.Parse([]byte(got), lexer.ModePhaenon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if File(again) != got {
+		t.Errorf("printing the printed text changed it:\n%s", File(again))
+	}
+}
