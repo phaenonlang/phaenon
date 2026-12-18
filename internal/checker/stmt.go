@@ -2035,8 +2035,53 @@ func (x *fnCtx) tryStmt(s *ast.Try, env *state) {
 		// the variable had takes away what a test found of it before, as
 		// one of another type does: the ways in kept what the block has
 		// since changed.
+		//
+		// The block starts from every way into it, the throws included,
+		// so a variable it leaves alone may have a wider type there than
+		// on the ways that go on past the try statement: those keep what
+		// they knew of it, as PHPStan's processFinallyScope keeps a type
+		// the block did not change. Left alone is a variable the block's
+		// text does not name, nor any variable it is a reference to, of
+		// the same type at the block's end as at its start, in a block
+		// that writes no variable without naming it; a closure that holds
+		// it by reference, or a reference the checker does not follow,
+		// may write it there unseen.
+		blockText := x.finallyText(s)
+		unnamed := blockText == nil || writesUnnamed(s.Finally)
+		var named map[string]bool
+		if !unnamed {
+			named = mentionedVariables(*blockText)
+		}
+		leftAlone := func(k string, v varInfo) bool {
+			if unnamed || x.byRef[k] || x.refTaken[k] {
+				return false
+			}
+			was, ok := start.vars[k]
+			if !ok || !types.Equal(was.t, v.t) || was.maybe != v.maybe || named[k] {
+				return false
+			}
+			for _, refs := range []map[string]bool{start.refs[k], fEnv.refs[k]} {
+				for o := range refs {
+					if named[o] {
+						return false
+					}
+				}
+			}
+			return true
+		}
 		for k, v := range fEnv.vars {
 			cur, ok := after.vars[k]
+			if leftAlone(k, v) {
+				if ok && len(cur.conds) > 0 && !types.Equal(cur.t, v.t) {
+					// Its type stands; what the conditions it was assigned
+					// from narrowed goes, as it went when the block's
+					// type, which carries none, was taken: a nest of try
+					// statements carries no more through each meet.
+					cur.conds = nil
+					after.vars[k] = cur
+				}
+				continue
+			}
 			if !ok || !types.Equal(cur.t, v.t) {
 				left := varInfo{t: v.t, maybe: v.maybe && cur.maybe, native: v.native, rewritten: v.rewritten}
 				if truth := verdictOf(v); truth != 0 {
@@ -2061,6 +2106,55 @@ func (x *fnCtx) tryStmt(s *ast.Try, env *state) {
 		return
 	}
 	*env = *joinAll(ends...)
+}
+
+// finallyText is the source of a try statement's finally block: from the
+// end of its body or of its last catch to the end of the statement, nil
+// where the file's source does not hold it.
+func (x *fnCtx) finallyText(s *ast.Try) *string {
+	if x.file == nil || s.S.End > len(x.file.Src) {
+		return nil
+	}
+	from := s.S.Start
+	for _, b := range s.Body {
+		from = max(from, b.Span().End)
+	}
+	for _, c := range s.Catches {
+		from = max(from, c.S.End)
+	}
+	if from > s.S.End {
+		return nil
+	}
+	text := string(x.file.Src[from:s.S.End])
+	if !strings.Contains(strings.ToLower(text), "finally") {
+		return nil
+	}
+	return &text
+}
+
+// mentionedVariables are the names a text holds as `$name`, each a whole
+// word, as variableMentions finds them: read once, for every variable a
+// finally block may leave alone.
+func mentionedVariables(text string) map[string]bool {
+	out := map[string]bool{}
+	for i := 0; i < len(text); i++ {
+		if text[i] != '$' {
+			continue
+		}
+		j := i + 1
+		for j < len(text) {
+			if c := text[j]; c == '_' || c >= 0x80 || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+				j++
+				continue
+			}
+			break
+		}
+		if j > i+1 {
+			out[text[i+1:j]] = true
+		}
+		i = j - 1
+	}
+	return out
 }
 
 // finallyRan gives exit, a state that leaves a try statement, what its
@@ -3094,6 +3188,7 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 	// closure does not capture is not the closure's.
 	captured := map[string]bool{}
 	capturePaths := func(name string) { captured[name] = true }
+	itself, holdsItself := x.holdsItself[e]
 	for _, u := range e.Uses {
 		info, ok := env.get(u.Var.Name)
 		if u.ByRef {
@@ -3103,7 +3198,17 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 				env.set(u.Var.Name, types.TNull)
 				info = varInfo{t: types.TNull}
 			}
-			cenv.set(u.Var.Name, info.t)
+			if holdsItself && u.Var.Name == itself && c.returnType != nil {
+				// `$f = function () use (&$f): T { … $f(…) … }`: the
+				// assignment is done before any call of the closure can
+				// begin, and nothing else writes $f, so the use holds the
+				// closure itself whenever the body runs, as PHPStan types it
+				// (its ClosureType). What the body writes to it still joins
+				// it, pass by pass (fixpoint).
+				cenv.set(u.Var.Name, types.Callable{Closure: true, HasSig: true, Params: cps, Return: c.returnType})
+			} else {
+				cenv.set(u.Var.Name, info.t)
+			}
 			capturePaths(u.Var.Name)
 			continue
 		}
@@ -3240,6 +3345,119 @@ func (x *fnCtx) closure(e *ast.Closure, env *state, expected types.Type) types.T
 	}
 	x.noteCallNative(e, native, ret)
 	return types.Callable{Closure: true, HasSig: true, Params: cps, Return: ret}
+}
+
+// closureHoldsItself reports the closure literal cl, assigned to name by
+// assign, as one whose by-reference use of name holds cl itself whenever
+// cl runs: a function's or a method's own body (not a closure's, whose
+// variables its own enclosing scope may hold by reference too) that has
+// no by-reference parameter of that name and writes name nowhere but in
+// assign and in cl's body, which the closure's passes follow. Outside cl,
+// name may be called, `$f(…)`, assigned by value to something else,
+// returned and captured by value; any other occurrence of it, an argument
+// included (a function may take it by reference), says no, and so does a
+// body that may write a variable without naming it.
+func (x *fnCtx) closureHoldsItself(name string, assign *ast.Assign, cl *ast.Closure) bool {
+	if x.enclosing != nil || x.refTaken[name] || cl.ReturnType == nil {
+		return false
+	}
+	usesItself := false
+	for _, u := range cl.Uses {
+		usesItself = usesItself || u.ByRef && u.Var.Name == name
+	}
+	if !usesItself {
+		return false
+	}
+	ix := x.selfRefIndex()
+	if ix == nil || ix.params[name] || !ix.closures[cl] {
+		return false
+	}
+	for _, v := range ix.vars[name] {
+		if cl.S.Start <= v.S.Start && v.S.End <= cl.S.End {
+			continue // in cl's body, which the closure's passes follow
+		}
+		if !ix.reads[v] && ix.targetOf[v] != assign {
+			return false
+		}
+	}
+	return true
+}
+
+// selfRefs is what closureHoldsItself needs of a function's or a method's
+// body, found in one walk for every closure in it: the closure literals,
+// each variable's occurrences, those that are a call's callee, the value
+// of a plain assignment by value, a returned value or a closure's
+// use by value (reads), and the assignment whose target each one is.
+type selfRefs struct {
+	params   map[string]bool
+	closures map[*ast.Closure]bool
+	vars     map[string][]*ast.Variable
+	reads    map[*ast.Variable]bool
+	targetOf map[*ast.Variable]*ast.Assign
+}
+
+// selfRefIndex is the index of the body being checked (selfRefs), nil
+// for one that is not a function's or a method's own, or that may write
+// a variable without naming it.
+func (x *fnCtx) selfRefIndex() *selfRefs {
+	if x.selfRefsDone {
+		return x.selfRefs
+	}
+	x.selfRefsDone = true
+	var body []ast.Stmt
+	var params []*ast.Param
+	switch {
+	case x.method != nil && x.method.Decl != nil:
+		body, params = x.method.Decl.Body, x.method.Decl.Params
+	case x.method == nil && x.function != nil && x.function.Decl != nil:
+		body, params = x.function.Decl.Body, x.function.Decl.Params
+	default:
+		return nil
+	}
+	if writesUnnamed(body) {
+		return nil
+	}
+	ix := &selfRefs{params: map[string]bool{}, closures: map[*ast.Closure]bool{}, vars: map[string][]*ast.Variable{},
+		reads: map[*ast.Variable]bool{}, targetOf: map[*ast.Variable]*ast.Assign{}}
+	for _, p := range params {
+		if p.Var != nil {
+			ix.params[p.Var.Name] = true
+		}
+	}
+	read := func(e ast.Expr) {
+		if v, ok := unparen(e).(*ast.Variable); ok {
+			ix.reads[v] = true
+		}
+	}
+	for _, s := range body {
+		ast.Inspect(s, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.Variable:
+				ix.vars[n.Name] = append(ix.vars[n.Name], n)
+			case *ast.Closure:
+				ix.closures[n] = true
+				for _, u := range n.Uses {
+					if !u.ByRef {
+						ix.reads[u.Var] = true
+					}
+				}
+			case *ast.Call:
+				read(n.Callee)
+			case *ast.Assign:
+				if v, ok := unparen(n.Target).(*ast.Variable); ok {
+					ix.targetOf[v] = n
+				}
+				if !n.ByRef && n.Op == token.Kind('=') {
+					read(n.Value)
+				}
+			case *ast.Return:
+				read(n.Expr)
+			}
+			return true
+		})
+	}
+	x.selfRefs = ix
+	return ix
 }
 
 // refinedReturn is a closure's declared return type narrowed to what its

@@ -357,7 +357,8 @@ func arithmeticAssign(op token.Kind) bool {
 // writesUnnamed reports whether a body holds something that can write a
 // variable, or read them all, without naming it: a variable variable,
 // extract(), compact(), get_defined_vars(), parse_str(), eval, include and
-// require, goto. PHP refuses to call the functions among them by a name
+// require, goto, and $GLOBALS, whose offsets are the variables of the
+// file's top level. PHP refuses to call the functions among them by a name
 // held in a variable, so their names as written are all of them; a
 // function of the same name in a namespace counts too.
 func writesUnnamed(stmts []ast.Stmt) bool {
@@ -367,6 +368,10 @@ func writesUnnamed(stmts []ast.Stmt) bool {
 			switch n := n.(type) {
 			case *ast.VariableVariable, *ast.StringVarName, *ast.Eval, *ast.Include, *ast.Goto, *ast.Withdrawn:
 				found = true
+			case *ast.Variable:
+				if n.Name == "GLOBALS" {
+					found = true
+				}
 			case *ast.Call:
 				if name, ok := n.Callee.(*ast.Name); ok && len(name.Parts) > 0 {
 					switch strings.ToLower(name.Parts[len(name.Parts)-1]) {
