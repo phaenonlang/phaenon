@@ -57,3 +57,21 @@ function asserted(string|int $v): void
         takesString($v);
     }
 }
+
+/**
+ * @param array<string, int> $values
+ */
+function takesInts(array $values): void
+{
+}
+
+/**
+ * @param array<string, int|string> $values
+ */
+function filtered(array $values): void
+{
+    takesInts(array_filter($values, is_int(...))); // want P2103 "array<string, int|string> given"
+    takesInts(array_filter($values, \PredicateOfANamespace\is_int(...))); // want P2103 "array<string, int|string> given"
+    takesInts(array_filter($values, static fn ($v) => is_int($v))); // want P2103 "array<string, int|string> given"
+    takesInts(array_filter($values, \is_int(...)));
+}

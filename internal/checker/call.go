@@ -817,17 +817,16 @@ func (x *fnCtx) specialReturn(name string, e *ast.Call, ret types.Type, env *sta
 		if sh, ok := argType(0).(types.Shape); ok && len(sh.Entries) == 0 {
 			return sh // nothing to filter: still []
 		}
+		if own { // not a namespace's own array_filter()
+			if t, ok := x.arrayFilterType(args, argType, env); ok {
+				return t
+			}
+		}
 		if a, ok := argType(0).(types.Array); ok {
 			if r, ok := ret.(types.Array); ok {
 				// The values are the array's: a callback over the keys
 				// (ARRAY_FILTER_USE_KEY) binds V to the key type as well.
-				v := a.Value
-				if len(args.Args) == 2 && args.Args[1].Value != nil {
-					if nv := x.filteredValue(args.Args[1].Value, a.Value, env); nv != nil {
-						v = nv
-					}
-				}
-				return types.Array{Key: r.Key, Value: v, List: false, NonEmpty: false}
+				return types.Array{Key: r.Key, Value: a.Value, List: false, NonEmpty: false}
 			}
 		}
 	case "array_values":
@@ -1414,58 +1413,1126 @@ func unnamedGroups(pattern types.Type) bool {
 
 var namedGroup = regexp.MustCompile(`\(\?(<[^=!]|P|'|\||[a-zA-Z^-]*J)|\(\*[A-Za-z_]*:`)
 
-// filteredValue is the value type array_filter() keeps under its callback:
-// what the callback's condition narrows the value to (`fn (?string $a) =>
-// null !== $a` keeps strings), or what a predicate name ('is_string')
-// asks for. nil when the callback says nothing usable.
-func (x *fnCtx) filteredValue(callback ast.Expr, value types.Type, env *state) types.Type {
-	var param string
-	var cond ast.Expr
-	switch f := callback.(type) {
-	case *ast.ArrowFunc:
-		if len(f.Params) != 1 {
-			return nil
+// arrayFilterType is what array_filter() keeps of an array, as PHP runs it
+// (and PHPStan's ArrayFilterFunctionReturnTypeHelper reads it):
+//
+//   - without a callback, or with null for one, the entries whose value is
+//     truthy, whatever the mode says;
+//   - with a callback, the entries it returns a truthy value for: the
+//     value (the default mode, ARRAY_FILTER_USE_VALUE), the key
+//     (ARRAY_FILTER_USE_KEY) or both (ARRAY_FILTER_USE_BOTH) narrowed by
+//     what its one returned condition proves of them, a closure's or an
+//     arrow function's, or by the predicate it names ('is_string',
+//     is_string(...)).
+//
+// A shape is filtered entry by entry: an entry the filter cannot keep
+// goes, one it may drop becomes optional, and the rest stay; the result is
+// a list where every entry that may go comes after those that stay. Any
+// other array keeps its key and value types, narrowed. ok is false where
+// the call says nothing of that kind: an argument spread or left open, a
+// mode not written as a constant expression, a callback of another kind
+// or written before the array, or an array argument of another type; the
+// caller types the call then.
+//
+// The callback is created where its argument is written, and captures
+// what it uses then; what is known of the scope is what is known after
+// every argument. The two are the same only where nothing written after
+// the callback can assign: the array comes before it, and the mode is
+// constant by its syntax (`($x = 'b') === 'b' ? 0 : 0` is mode 0 to its
+// type and an assignment after the callback).
+func (x *fnCtx) arrayFilterType(args *ast.ArgList, argType func(int) types.Type, env *state) (types.Type, bool) {
+	at, cb, mode := -1, -1, -1
+	for i, a := range args.Args {
+		if a.Unpack || a.Placeholder != nil || a.Value == nil {
+			return nil, false
 		}
-		param, cond = f.Params[0].Var.Name, f.Body
+		name := ""
+		if a.Name != nil {
+			name = a.Name.Name
+		} else if i < 3 {
+			name = [3]string{"array", "callback", "mode"}[i]
+		}
+		switch name {
+		case "array":
+			at = i
+		case "callback":
+			cb = i
+		case "mode":
+			mode = i
+		default:
+			return nil, false
+		}
+	}
+	if at < 0 {
+		return nil, false
+	}
+	useValue, useKey := true, false
+	if cb >= 0 && cb < at && !isNullConst(unparen(args.Args[cb].Value)) {
+		return nil, false
+	}
+	if mode >= 0 {
+		if !constantBySyntax(args.Args[mode].Value) {
+			return nil, false
+		}
+		lit, ok := argType(mode).(types.Int)
+		if !ok || lit.Lo != lit.Hi {
+			return nil, false
+		}
+		switch lit.Lo {
+		case 0: // ARRAY_FILTER_USE_VALUE
+		case 1: // ARRAY_FILTER_USE_BOTH
+			useKey = true
+		case 2: // ARRAY_FILTER_USE_KEY
+			useValue, useKey = false, true
+		default:
+			return nil, false // a ValueError
+		}
+	}
+	var filter arrayFilter
+	if cb < 0 || isNullConst(unparen(args.Args[cb].Value)) {
+		filter = truthyFilter{}
+	} else if filter = x.callbackFilter(args.Args[cb].Value, useValue, useKey, env, argType(at)); filter == nil {
+		return nil, false
+	}
+	var out []types.Type
+	for _, m := range types.Members(argType(at)) {
+		switch m := m.(type) {
+		case types.Array:
+			if m.Key == nil || m.Value == nil {
+				return nil, false
+			}
+			k, v, _ := filter.keeps(m.Key, m.Value, x)
+			if isNeverType(k) || isNeverType(v) {
+				out = append(out, types.Shape{})
+			} else {
+				out = append(out, types.Array{Key: k, Value: v})
+			}
+		case types.Shape:
+			out = append(out, x.filteredShape(m, filter))
+		default:
+			return nil, false
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return types.MakeUnion(out...), true
+}
+
+// constantBySyntax reports an int literal, a constant, a class constant
+// or a `|` of those: an expression that assigns nothing, whatever its
+// type says.
+func constantBySyntax(e ast.Expr) bool {
+	switch e := unparen(e).(type) {
+	case *ast.IntLit, *ast.ConstFetch, *ast.Name: // a constant is a Name where an expression stands
+		return true
+	case *ast.ClassConstFetch:
+		_, named := e.Class.(*ast.Name)
+		_, ident := e.Name.(*ast.Ident)
+		return named && ident
+	case *ast.Binary:
+		return e.Op == token.Kind('|') && constantBySyntax(e.Left) && constantBySyntax(e.Right)
+	}
+	return false
+}
+
+// filteredShape is a shape array_filter() has filtered entry by entry.
+func (x *fnCtx) filteredShape(sh types.Shape, filter arrayFilter) types.Type {
+	// A list stays one where nothing comes after an entry that may go
+	// but entries that go: the entries kept are numbered 0.. still.
+	list := !sh.Unsealed && (sh.List || shapeIsList(sh))
+	const (
+		kept = iota // every entry so far stays
+		open        // the one entry that may go came
+		gone        // entries go from here on
+	)
+	phase := kept
+	out := types.Shape{Unsealed: sh.Unsealed}
+	for _, e := range sh.Entries {
+		var key types.Type = types.StringLit{V: e.Key}
+		if e.IsInt {
+			key = types.IntLit(e.IntKey)
+		}
+		k, v, sure := filter.keeps(key, e.Type, x)
+		switch {
+		case isNeverType(k) || isNeverType(v):
+			phase = gone
+			continue
+		case sure && !e.Optional:
+			list = list && phase == kept
+		default:
+			list = list && phase == kept
+			phase = open
+		}
+		e.Type, e.Optional = v, e.Optional || !sure
+		out.Entries = append(out.Entries, e)
+	}
+	out.List = list
+	return out
+}
+
+// arrayFilter is what array_filter() keeps of an entry: its key and its
+// value narrowed to what the entries kept may hold, never where none is
+// kept, and sure where every such entry is.
+type arrayFilter interface {
+	keeps(key, value types.Type, x *fnCtx) (k, v types.Type, sure bool)
+}
+
+// truthyFilter keeps the entries whose value is truthy, array_filter()
+// without a callback.
+type truthyFilter struct{}
+
+func (truthyFilter) keeps(key, value types.Type, x *fnCtx) (types.Type, types.Type, bool) {
+	return key, types.Truthy(value), isNeverType(types.Falsy(value)) && !mayBeFalsyObject(value, x.p())
+}
+
+// falsyObjectClasses are the classes whose objects PHP may take for
+// false: an empty SimpleXMLElement, a GMP or a BcMath\Number of 0, the
+// three PHPStan's ObjectType::toBoolean names.
+var falsyObjectClasses = []string{"SimpleXMLElement", "GMP", "BcMath\\Number"}
+
+// mayBeFalsyObject reports a type that may hold an object PHP takes for
+// false (falsyObjectClasses), which the lattice's Falsy takes for true.
+//
+// A class type may hold one where it is SimpleXMLElement or a class
+// extending it, GMP or BcMath\Number, or an interface: a class extending
+// SimpleXMLElement may implement any interface (the three implement
+// Stringable, Countable, Traversable, Iterator and RecursiveIterator
+// themselves) but those PHP keeps to classes of its own choosing
+// (keptInterfaces). Any other class may not: GMP and BcMath\Number are
+// final, none of the three has a parent class to be an instance of, and
+// a class that is not SimpleXMLElement nor extends it has no subclass
+// that does, since a class extends one class. An enum is such a class.
+// A class not known may be any. object, an object shape, mixed, iterable
+// (a Traversable) and a callable that is no Closure (an object with
+// __invoke()) may hold one; a template what its bound may; an
+// intersection what every one of its members may.
+func mayBeFalsyObject(t types.Type, h types.Hierarchy) bool {
+	for _, m := range types.Members(t) {
+		switch m := m.(type) {
+		case types.Class:
+			if classMayBeFalsy(m.Name, h) {
+				return true
+			}
+		case types.Static:
+			if m.Of == nil || classMayBeFalsy(m.Of.Name, h) {
+				return true
+			}
+		case types.This:
+			if m.Of == nil || classMayBeFalsy(m.Of.Name, h) {
+				return true
+			}
+		case types.Param:
+			if m.Bound == nil || mayBeFalsyObject(m.Bound, h) {
+				return true
+			}
+		case types.Intersection:
+			all := true
+			for _, p := range m.Types {
+				all = all && mayBeFalsyObject(p, h)
+			}
+			if all {
+				return true
+			}
+		case types.Callable:
+			if !m.Closure {
+				return true
+			}
+		case types.Object, types.ObjectShape, types.Iterable, types.Mixed:
+			return true
+		}
+	}
+	return false
+}
+
+func classMayBeFalsy(name string, h types.Hierarchy) bool {
+	if !h.Exists(name) {
+		return true
+	}
+	if h.IsInterface(name) {
+		for _, only := range keptInterfaces {
+			if h.IsSubclassOf(name, only) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, f := range falsyObjectClasses {
+		if h.IsSubclassOf(name, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// keptInterfaces are the interfaces PHP lets no class extending
+// SimpleXMLElement implement: those it keeps to its own kinds, an enum's
+// (UnitEnum), an Exception's or an Error's (Throwable), DateTime's or
+// DateTimeImmutable's (DateTimeInterface), and IteratorAggregate, which
+// no Iterator may implement as well. An interface extending one of them
+// is kept as it is. An interface whose method SimpleXMLElement declares
+// otherwise may still be implemented: a subclass reconciles the two
+// (a return type of never satisfies both).
+var keptInterfaces = []string{"UnitEnum", "Throwable", "DateTimeInterface", "IteratorAggregate"}
+
+// predicateFilter keeps the entries whose value, or key, a predicate such
+// as is_string() takes.
+type predicateFilter struct {
+	target types.Type
+	key    bool // the predicate is handed the key (ARRAY_FILTER_USE_KEY)
+	sure   bool // the predicate may say true of every value it takes
+}
+
+func (f predicateFilter) keeps(key, value types.Type, x *fnCtx) (types.Type, types.Type, bool) {
+	tested := value
+	if f.key {
+		tested = key
+	}
+	narrowed := types.Intersect(tested, f.target, x.p())
+	// Every value is kept where the test would be always true of it, as
+	// the test of the predicate decides that (predicateCall).
+	sure := f.sure && types.IsSubtype(tested, f.target, x.p()) && isNeverType(x.subtract(tested, f.target, x.p())) && !isParamType(tested)
+	if f.key {
+		return narrowed, value, sure
+	}
+	return key, narrowed, sure
+}
+
+// arrayParts is the keys and the values an array type holds, each a
+// union over its members and entries.
+func arrayParts(t types.Type) (keys, values types.Type) {
+	var ks, vs []types.Type
+	for _, m := range types.Members(t) {
+		switch m := m.(type) {
+		case types.Array:
+			k, v := m.Key, m.Value
+			if k == nil || v == nil {
+				k, v = types.TMixed, types.TMixed
+			}
+			ks, vs = append(ks, k), append(vs, v)
+		case types.Shape:
+			for _, e := range m.Entries {
+				if e.IsInt {
+					ks = append(ks, types.IntLit(e.IntKey))
+				} else {
+					ks = append(ks, types.StringLit{V: e.Key})
+				}
+				vs = append(vs, e.Type)
+			}
+			if m.Unsealed {
+				ks, vs = append(ks, types.MakeUnion(types.TInt, types.TString)), append(vs, types.TMixed)
+			}
+		default:
+			ks, vs = append(ks, types.TMixed), append(vs, types.TMixed)
+		}
+	}
+	return types.MakeUnion(ks...), types.MakeUnion(vs...)
+}
+
+// conditionFilter keeps the entries for which the condition a callback
+// returns holds, its parameters bound to the value and the key as the
+// mode hands them over.
+//
+// What the condition proves of a parameter is what the entry kept holds
+// only where it is sure to be read of the entry as PHP hands it, and of
+// its truth as PHP takes it. So the callback concludes nothing, every
+// entry kept as handed and none for sure, where it may change what a
+// parameter holds (concludesNothing). And the lattice takes every object
+// for true, where PHP takes an empty SimpleXMLElement, a GMP or a
+// BcMath\Number of 0 for false (mayBeFalsyObject): where the callback
+// takes the truth of the value parameter, or compares it loosely, an
+// entry that may hold such an object is kept as handed and unsure; where
+// it does so of another expression that may hold one, every entry is.
+type conditionFilter struct {
+	cond       ast.Expr
+	callback   ast.Expr // the arrow function or the closure
+	env        *state   // the scope the callback is written in
+	value, key string   // the parameters, "" for one the mode does not bind
+	// keys and values are what the array holds, of which another
+	// expression whose truth is taken is typed (falsyElsewhere).
+	keys, values types.Type
+	scan         *callbackScan
+}
+
+// callbackScan is what is read of a callback once, for all its entries.
+type callbackScan struct {
+	nothing    bool       // concludesNothing
+	valueTruth bool       // the value parameter's truth is taken, or it is compared loosely
+	others     []ast.Expr // the other expressions so read
+	typed      bool       // others have been typed
+	otherFalsy bool       // one of them may hold an object PHP takes for false
+	kept       map[string]keptEntry
+}
+
+type keptEntry struct {
+	key, value types.Type
+	sure       bool
+}
+
+func (f conditionFilter) keeps(key, value types.Type, x *fnCtx) (types.Type, types.Type, bool) {
+	sc := f.scan
+	if sc.nothing || f.value != "" && sc.valueTruth && mayBeFalsyObject(value, x.p()) || x.falsyElsewhere(f) {
+		return key, value, false
+	}
+	// Entries alike are filtered alike: a shape of many entries of a few
+	// types runs the condition once a type.
+	memo := types.Print(value)
+	if f.key != "" {
+		memo += "\x00" + types.Print(key)
+	}
+	e, ok := sc.kept[memo]
+	if !ok {
+		e.key, e.value, e.sure = f.narrowed(key, value, x)
+		sc.kept[memo] = e
+	}
+	if f.key == "" && !isNeverType(e.key) {
+		e.key = key // the entry's own: a shape's keys differ where its values do not
+	}
+	return e.key, e.value, e.sure
+}
+
+// narrowed is what the condition proves of an entry it holds for.
+func (f conditionFilter) narrowed(key, value types.Type, x *fnCtx) (types.Type, types.Type, bool) {
+	saved := x.c.mark()
+	defer x.c.rollback(saved) // the callback was checked as an argument already
+	env := f.env.clone()
+	if f.value != "" {
+		env.set(f.value, value)
+	}
+	if f.key != "" {
+		env.set(f.key, key)
+	}
+	then, els, truth := x.weighed(f.cond, env, f)
+	if then == nil || els == nil {
+		return key, value, false
+	}
+	// What the callback proved of the entry, `isset($r['name'])` included,
+	// is in its parameters' types: the key is there, as PHPStan has it.
+	// An entry is kept for sure where the condition cannot fail for it.
+	k, v, sure := key, value, false
+	if f.value != "" {
+		if info, ok := then.get(f.value); ok {
+			v = info.t
+		}
+		if info, ok := els.get(f.value); ok && isNeverType(info.t) {
+			sure = true
+		}
+	}
+	if f.key != "" {
+		if info, ok := then.get(f.key); ok {
+			k = info.t
+		}
+		if info, ok := els.get(f.key); ok && isNeverType(info.t) {
+			sure = true
+		}
+	}
+	if isNeverType(k) {
+		v = types.TNever
+	}
+	// A condition true or false by its type alone, `fn ($v) => true`, a
+	// method declared `: true`, `strlen($v) > 0` of a non-empty-string,
+	// narrows no parameter: weighed says so. Where the parameters say
+	// otherwise, nothing is sure.
+	switch gone := isNeverType(v); {
+	case truth > 0 && gone, truth < 0 && sure:
+		return key, value, false
+	case truth > 0:
+		sure = true
+	case truth < 0:
+		return key, types.TNever, false
+	}
+	return k, v, sure
+}
+
+// weighed is cond() of a callback's condition, the same two ways, and
+// what the condition is for sure: 1 where it is true, -1 where false, 0
+// where either. `&&`, `||` and `!` are weighed as PHP evaluates them,
+// each operand in the way it runs in; any other test is sure where the
+// flow found one of its ways dead, where a parameter is never in one of
+// them, or where its type is the literal true or false: a function or a
+// method declared so, a test the flow decided (`is_int($v)` of an int),
+// an ordering of ints its operands' types decide, `$v === $v` of a value
+// that holds no float (NAN is not identical to itself). A test whose type
+// is never says nothing: an entry whose test throws leaves no result.
+func (x *fnCtx) weighed(e ast.Expr, env *state, f conditionFilter) (then, els *state, truth int) {
+	switch e := e.(type) {
+	case *ast.Paren:
+		return x.weighed(e.Expr, env, f)
+	case *ast.Unary:
+		if e.Op == token.Kind('!') {
+			t, f, sure := x.weighed(e.Expr, env, f)
+			return f, t, -sure
+		}
+	case *ast.Binary:
+		switch e.Op {
+		case token.T_BOOLEAN_AND, token.T_LOGICAL_AND:
+			t1, f1, l := x.weighed(e.Left, env, f)
+			if t1 == nil || f1 == nil {
+				return nil, nil, 0
+			}
+			positive, _ := x.guardOf(e.Left)
+			pop := x.c.pushGuard(positive)
+			t2, f2, r := x.weighed(e.Right, t1, f)
+			pop()
+			if t2 == nil || f2 == nil {
+				return nil, nil, 0
+			}
+			switch {
+			case l < 0 || r < 0:
+				truth = -1 // false wherever the right operand runs
+			case l > 0 && r > 0:
+				truth = 1
+			}
+			return t2, join(f1, f2), truth
+		case token.T_BOOLEAN_OR, token.T_LOGICAL_OR:
+			t1, f1, l := x.weighed(e.Left, env, f)
+			if t1 == nil || f1 == nil {
+				return nil, nil, 0
+			}
+			_, negative := x.guardOf(e.Left)
+			pop := x.c.pushGuard(negative)
+			t2, f2, r := x.weighed(e.Right, f1, f)
+			pop()
+			if t2 == nil || f2 == nil {
+				return nil, nil, 0
+			}
+			switch {
+			case l > 0 || r > 0:
+				truth = 1 // true wherever the right operand runs
+			case l < 0 && r < 0:
+				truth = -1
+			}
+			return join(t1, t2), f2, truth
+		}
+	}
+	before := env.clone()
+	x.condValueType = types.TBool // not a value a test nested in this one left
+	then, els = x.cond(e, env)
+	if then == nil || els == nil {
+		return then, els, 0
+	}
+	never := func(s *state) bool {
+		for _, name := range []string{f.value, f.key} {
+			if info, ok := s.get(name); name != "" && ok && isNeverType(info.t) {
+				return true
+			}
+		}
+		return false
+	}
+	no, yes := then.dead || never(then), els.dead || never(els)
+	switch {
+	case no && yes:
+		return then, els, 0 // the test cannot end: it throws, or exits
+	case yes:
+		return then, els, 1
+	case no:
+		return then, els, -1
+	}
+	if b, ok := x.condValueType.(types.BoolLit); ok {
+		if b.V {
+			return then, els, 1
+		}
+		return then, els, -1
+	}
+	if b, ok := e.(*ast.Binary); ok {
+		truth = x.decidedByTypes(b, before)
+	}
+	return then, els, truth
+}
+
+// decidedByTypes is the outcome of an ordering of ints, or of a strict
+// comparison of a variable with itself, as the checker's types of its
+// operands fix it: 1 always true, -1 always false, 0 either.
+func (x *fnCtx) decidedByTypes(e *ast.Binary, env *state) int {
+	switch e.Op {
+	case token.Kind('>'), token.Kind('<'), token.T_IS_GREATER_OR_EQUAL, token.T_IS_SMALLER_OR_EQUAL:
+		lt := x.exprLenient(e.Left, env)
+		rt := x.exprLenient(e.Right, env)
+		li, lok := lt.(types.Int)
+		ri, rok := rt.(types.Int)
+		if !lok || !rok {
+			return 0
+		}
+		if always, value := orderingOutcome(e.Op, li, ri); always {
+			if value {
+				return 1
+			}
+			return -1
+		}
+	case token.T_IS_IDENTICAL, token.T_IS_NOT_IDENTICAL:
+		l, lok := e.Left.(*ast.Variable)
+		r, rok := e.Right.(*ast.Variable)
+		if !lok || !rok || l.Name != r.Name {
+			return 0
+		}
+		info, ok := env.get(l.Name)
+		noFloat := types.MakeUnion(types.TInt, types.TString, types.TBool, types.TNull, types.TObject)
+		if !ok || isNeverType(info.t) || types.IsMixed(info.t) || !types.IsSubtype(info.t, noFloat, x.p()) {
+			return 0
+		}
+		if e.Op == token.T_IS_IDENTICAL {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+// falsyElsewhere says whether an expression other than the value
+// parameter whose truth the callback takes may hold an object PHP takes
+// for false. Each is typed once, with the parameters bound to all the
+// array holds, and only when the callback reads such an expression.
+func (x *fnCtx) falsyElsewhere(f conditionFilter) bool {
+	sc := f.scan
+	if len(sc.others) == 0 {
+		return false
+	}
+	if !sc.typed {
+		sc.typed = true
+		saved := x.c.mark()
+		env := f.env.clone()
+		if f.value != "" {
+			env.set(f.value, f.values)
+		}
+		if f.key != "" {
+			env.set(f.key, f.keys)
+		}
+		for _, e := range sc.others {
+			if mayBeFalsyObject(x.exprLenient(e, env.clone()), x.p()) {
+				sc.otherFalsy = true
+				break
+			}
+		}
+		x.c.rollback(saved)
+	}
+	return sc.otherFalsy
+}
+
+// scanCallback reads what a callback's condition does that its narrowing
+// does not follow: whether it concludes nothing (concludesNothing), and
+// the expressions whose truth it takes, or that it compares loosely, as
+// PHP takes the truth of an object the lattice does not.
+func (x *fnCtx) scanCallback(callback, cond ast.Expr, value, key string, env *state) *callbackScan {
+	sc := &callbackScan{kept: map[string]keptEntry{}}
+	if sc.nothing = x.concludesNothing(callback, value, key, env); sc.nothing {
+		return sc
+	}
+	read := func(e ast.Expr) {
+		if v, ok := unparen(e).(*ast.Variable); ok && value != "" && v.Name == value {
+			sc.valueTruth = true
+		} else {
+			sc.others = append(sc.others, e)
+		}
+	}
+	var visit func(e ast.Expr, truth bool)
+	// within visits what e holds, none of whose truth is taken but where
+	// a construct inside takes the truth of its own operands.
+	within := func(e ast.Expr) {
+		ast.Inspect(e, func(n ast.Node) bool {
+			if n == ast.Node(e) {
+				return true
+			}
+			if sub, ok := n.(ast.Expr); ok {
+				visit(sub, false)
+				return false
+			}
+			return true
+		})
+	}
+	visit = func(e ast.Expr, truth bool) {
+		switch n := e.(type) {
+		case nil:
+			return
+		case *ast.Paren:
+			visit(n.Expr, truth)
+			return
+		case *ast.Closure, *ast.ArrowFunc:
+			return // its own condition, which narrows nothing here
+		case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.ConstFetch, *ast.Isset, *ast.Instanceof:
+			within(e)
+			return
+		case *ast.Unary:
+			switch n.Op {
+			case token.Kind('!'):
+				visit(n.Expr, true)
+				return
+			case token.Kind('@'):
+				visit(n.Expr, truth)
+				return
+			}
+		case *ast.Binary:
+			switch n.Op {
+			case token.T_BOOLEAN_AND, token.T_BOOLEAN_OR, token.T_LOGICAL_AND, token.T_LOGICAL_OR, token.T_LOGICAL_XOR:
+				visit(n.Left, true)
+				visit(n.Right, true)
+				return
+			case token.T_IS_EQUAL, token.T_IS_NOT_EQUAL, token.Kind('<'), token.Kind('>'),
+				token.T_IS_SMALLER_OR_EQUAL, token.T_IS_GREATER_OR_EQUAL, token.T_SPACESHIP:
+				for _, o := range []ast.Expr{n.Left, n.Right} {
+					switch unparen(o).(type) {
+					case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.ConstFetch:
+					default:
+						read(o)
+					}
+					visit(o, false)
+				}
+				return
+			case token.T_IS_IDENTICAL, token.T_IS_NOT_IDENTICAL:
+				visit(n.Left, false)
+				visit(n.Right, false)
+				return
+			case token.T_COALESCE:
+				visit(n.Left, truth)
+				visit(n.Right, truth)
+				return
+			}
+		case *ast.Ternary:
+			visit(n.Cond, true)
+			visit(n.Then, truth)
+			visit(n.Else, truth)
+			return
+		case *ast.Cast:
+			if n.Op == token.T_BOOL_CAST {
+				visit(n.Expr, true)
+				return
+			}
+		case *ast.Empty:
+			visit(n.Expr, true)
+			return
+		case *ast.Match:
+			visit(n.Subject, false)
+			for _, arm := range n.Arms {
+				for _, c := range arm.Conds {
+					visit(c, false)
+				}
+				visit(arm.Body, truth)
+			}
+			return
+		case *ast.Assign:
+			if n.Op == token.Kind('=') && !n.ByRef {
+				visit(n.Value, truth)
+				visit(n.Target, false)
+				return
+			}
+		case *ast.Call:
+			if name, ok := n.Callee.(*ast.Name); ok && strings.EqualFold(name.Parts[len(name.Parts)-1], "boolval") &&
+				n.Args != nil && len(n.Args.Args) == 1 && n.Args.Args[0].Value != nil {
+				visit(n.Args.Args[0].Value, true)
+				return
+			}
+		}
+		if truth {
+			read(e)
+		}
+		within(e)
+	}
+	visit(cond, true)
+	return sc
+}
+
+// concludesNothing says whether a callback may change what one of the
+// parameters named (value, key; "" for none) holds before or while its
+// condition reads it, so that what the condition proves is of another
+// value than the entry PHP keeps: the callback assigns or increments a
+// parameter or an element of it, holds a reference of any kind (=&, an
+// array item or a closure's capture by reference, a parameter taken or a
+// function returning by reference), passes a variable to a parameter
+// that takes a reference, or a parameter to a callee whose parameters
+// are not known (a call through a value, a method of a receiver of no
+// class that has it, a class named by a value), or writes variables it
+// does not name (a variable variable, extract(), parse_str(), eval,
+// include). Nor does one that names a global constant other than PHP's
+// own (programConstant): the value the program sees is not the only one
+// it may have.
+func (x *fnCtx) concludesNothing(callback ast.Expr, value, key string, env *state) bool {
+	named := func(e ast.Expr) bool {
+		v := refRoot(unparen(e))
+		return v != nil && v.Name != "" && (v.Name == value || v.Name == key)
+	}
+	var target func(e ast.Expr) bool
+	target = func(e ast.Expr) bool {
+		if lit, ok := unparen(e).(*ast.ArrayLit); ok {
+			for _, it := range lit.Items {
+				if it != nil && it.Value != nil && target(it.Value) {
+					return true
+				}
+			}
+			return false
+		}
+		return named(e)
+	}
+	passes := func(args *ast.ArgList) bool {
+		if args == nil {
+			return false
+		}
+		for _, a := range args.Args {
+			if a.Value != nil && named(a.Value) {
+				return true
+			}
+		}
+		return false
+	}
+	byRef := func(params []*ast.Param) bool {
+		for _, p := range params {
+			if p.ByRef {
+				return true
+			}
+		}
+		return false
+	}
+	// The names that are no constant: a function's, a class's, a type's,
+	// an attribute's. The parser leaves a constant a bare name, so every
+	// other name is one.
+	notConstant := map[*ast.Name]bool{}
+	notConst := func(e ast.Node) {
+		if n, ok := e.(*ast.Name); ok {
+			notConstant[n] = true
+		}
+	}
+	nothing := false
+	ast.Inspect(callback, func(n ast.Node) bool {
+		if nothing {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.ClassConstFetch:
+			notConst(n.Class)
+		case *ast.StaticPropertyFetch:
+			notConst(n.Class)
+		case *ast.Instanceof:
+			notConst(n.Class)
+		case *ast.NamedType:
+			notConst(n.Name)
+		case *ast.Attribute:
+			notConst(n.Name)
+		case *ast.Name:
+			nothing = !notConstant[n] && x.programConstant(n)
+		case *ast.ConstFetch:
+			nothing = x.programConstant(n.Name)
+		}
+		if nothing {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.Assign:
+			nothing = n.ByRef || target(n.Target)
+		case *ast.IncDec:
+			nothing = named(n.Expr)
+		case *ast.ArrayItem:
+			nothing = n.ByRef
+		case *ast.Closure:
+			nothing = n.ByRef || byRef(n.Params)
+			for _, u := range n.Uses {
+				nothing = nothing || u.ByRef
+			}
+		case *ast.ArrowFunc:
+			nothing = n.ByRef || byRef(n.Params)
+		case *ast.Variable:
+			nothing = x.c.refVars[n]
+		case *ast.VariableVariable, *ast.Eval, *ast.Include:
+			nothing = true
+		case *ast.Call:
+			notConst(n.Callee)
+			if name, ok := n.Callee.(*ast.Name); ok {
+				switch strings.ToLower(name.Parts[len(name.Parts)-1]) {
+				case "extract", "parse_str":
+					nothing = true
+				}
+			}
+			nothing = nothing || x.c.unknownCallee[n] && passes(n.Args)
+		case *ast.MethodCall:
+			nothing = passes(n.Args) && !x.methodKnown(n, env)
+		case *ast.StaticCall:
+			notConst(n.Class)
+			_, named := n.Class.(*ast.Name)
+			nothing = !named && passes(n.Args)
+		case *ast.New:
+			notConst(n.Class)
+			_, named := n.Class.(*ast.Name)
+			nothing = !named && passes(n.Args)
+		}
+		return !nothing
+	})
+	return nothing
+}
+
+// programConstant reports a name that reads a global constant other than
+// true, false, null and PHP's own: one the program or a vendor file
+// defines, or one it does not know. A `const` or a define() may be
+// written again in another branch or file, or outside the program, so
+// the value the checker sees is not the only one the constant may have,
+// and a callback's condition that reads it decides nothing for sure.
+func (x *fnCtx) programConstant(n *ast.Name) bool {
+	if x.specialConst(n) != nil || x.typeParamRef(n) != nil {
+		return false
+	}
+	ns, global := x.res.Scope().ResolveConst(n)
+	for _, name := range []string{ns, global} {
+		if k := x.p().Constant(name); k != nil {
+			return k.File == nil || !k.File.IsStub()
+		}
+	}
+	return true
+}
+
+// callbackFilter is the filter of a callback array_filter() is given, nil
+// where it says nothing that narrows. A parameter is read as the entry
+// only where it is handed the entry as it is: a variadic one holds a list
+// of the arguments, and one whose declared type does not take the entry's
+// is handed what PHP coerces the entry to, which the entry kept is not
+// (`fn (float $f) => is_float($f)` keeps the ints of a list of ints).
+func (x *fnCtx) callbackFilter(callback ast.Expr, useValue, useKey bool, env *state, array types.Type) arrayFilter {
+	var params []*ast.Param
+	var cond ast.Expr
+	switch f := unparen(callback).(type) {
+	case *ast.ArrowFunc:
+		params, cond = f.Params, f.Body
 	case *ast.Closure:
-		if len(f.Params) != 1 || len(f.Body) != 1 {
+		if len(f.Body) != 1 {
 			return nil
 		}
 		r, ok := f.Body[0].(*ast.Return)
 		if !ok || r.Expr == nil {
 			return nil
 		}
-		param, cond = f.Params[0].Var.Name, r.Expr
+		params, cond = f.Params, r.Expr
+		// The body sees its parameters and what it captures, with what the
+		// scope knows of the captured arrays' offsets, and no other
+		// variable of the scope: one it reads uncaptured is undefined.
+		closureEnv := newEnv()
+		for _, u := range f.Uses {
+			if info, ok := env.get(u.Var.Name); ok {
+				closureEnv.vars[u.Var.Name] = info
+			}
+			for k, t := range env.paths {
+				if pathOf(k, u.Var.Name) {
+					closureEnv.paths[k] = t
+				}
+			}
+		}
+		env = closureEnv
 	case *ast.StringLit:
+		if useValue && useKey {
+			return nil // a predicate takes one argument
+		}
 		name := strings.ToLower(strings.TrimPrefix(program.StringValue(f), "\\"))
 		if target := predicateTarget(name); target != nil {
-			return types.Intersect(value, target, x.p())
+			return predicateFilter{target: target, key: useKey, sure: name != "is_callable"}
 		}
 		return nil
 	case *ast.Call:
 		// is_string(...): the predicate as a first-class callable
 		n, ok := f.Callee.(*ast.Name)
-		if !ok || f.Args == nil || !f.Args.FirstClassCallable {
+		if !ok || f.Args == nil || !f.Args.FirstClassCallable || useValue && useKey {
 			return nil
 		}
-		if target := predicateTarget(strings.ToLower(n.Parts[len(n.Parts)-1])); target != nil {
-			return types.Intersect(value, target, x.p())
+		name := x.phpFunction(n)
+		if target := predicateTarget(name); target != nil {
+			return predicateFilter{target: target, key: useKey, sure: name != "is_callable"}
 		}
 		return nil
 	default:
 		return nil
 	}
-	saved := x.c.mark()
-	cenv := env.clone()
-	cenv.set(param, value)
-	then, _ := x.cond(cond, cenv)
-	x.c.rollback(saved) // the callback was checked as an argument already
-	// What the callback proved of the element, `isset($r['name'])`
-	// included, is in its type: the key is there, as PHPStan has it.
-	if info, ok := then.get(param); ok {
-		return info.t
+	// Each call starts from what the callback captured, which is what the
+	// scope's variables held: what the scope knows of a property, a static
+	// property, a method's result or an offset is another thing, which an
+	// earlier call may have changed (`$v !== $o->last && ($o->last = $v)`
+	// keeps one of two equal entries, which `$o->last = 'x'` before the
+	// call does not say).
+	start := env.clone()
+	start.paths, start.proved = map[string]types.Type{}, nil
+	env = start
+	filter := conditionFilter{cond: cond, callback: callback, env: env}
+	bind := func(i int) (string, bool) {
+		if i >= len(params) {
+			return "", true
+		}
+		p := params[i]
+		if p.Variadic || p.Var == nil {
+			return "", false
+		}
+		return p.Var.Name, true
 	}
-	return nil
+	var ok bool
+	switch {
+	case useValue && useKey:
+		if filter.value, ok = bind(0); !ok {
+			return nil
+		}
+		if filter.key, ok = bind(1); !ok {
+			return nil
+		}
+	case useKey:
+		if filter.key, ok = bind(0); !ok {
+			return nil
+		}
+	default:
+		if filter.value, ok = bind(0); !ok {
+			return nil
+		}
+	}
+	if filter.value == "" && filter.key == "" {
+		return nil
+	}
+	filter.keys, filter.values = arrayParts(array)
+	bound := env.clone()
+	if filter.value != "" {
+		bound.set(filter.value, filter.values)
+	}
+	if filter.key != "" {
+		bound.set(filter.key, filter.keys)
+	}
+	saved := x.c.mark()
+	filter.scan = x.scanCallback(callback, cond, filter.value, filter.key, bound)
+	x.c.rollback(saved)
+	return coercionChecked{filter: filter, params: params, useValue: useValue}
+}
+
+// coercionChecked reads a callback's condition only of the entries its
+// parameters are handed as they are; of any other, the filter says
+// nothing but that the entry may go.
+type coercionChecked struct {
+	filter   conditionFilter
+	params   []*ast.Param
+	useValue bool
+}
+
+func (f coercionChecked) keeps(key, value types.Type, x *fnCtx) (types.Type, types.Type, bool) {
+	handed := []types.Type{value, key}
+	if !f.useValue {
+		handed = []types.Type{key}
+	}
+	for i, t := range handed {
+		if i >= len(f.params) {
+			break
+		}
+		if declared := x.res.Native(f.params[i].Type); declared != nil && mayCoerce(t, declared, x.p()) {
+			return key, value, false
+		}
+	}
+	return f.filter.keeps(key, value, x)
+}
+
+// methodKnown says whether every class the receiver of a method call may
+// be has the method, so that its parameters, and which of them takes a
+// reference, are known.
+func (x *fnCtx) methodKnown(n *ast.MethodCall, env *state) bool {
+	name, ok := n.Name.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	recv := x.exprLenient(n.Object, env.clone())
+	for _, m := range types.Members(recv) {
+		var class string
+		switch m := m.(type) {
+		case types.Null:
+			continue
+		case types.Class:
+			class = m.Name
+		case types.EnumCase:
+			class = m.Class
+		case types.Static:
+			if m.Of != nil {
+				class = m.Of.Name
+			}
+		case types.This:
+			if m.Of != nil {
+				class = m.Of.Name
+			}
+		}
+		if class == "" {
+			return false
+		}
+		if has, _, _ := x.p().HasMethod(class, name.Name); !has {
+			return false
+		}
+	}
+	return true
+}
+
+// mayCoerce says whether a parameter declared so may be handed another
+// value than the t it is given. A callback array_filter() calls runs in
+// coercive mode, whatever the file declares: a scalar becomes the scalar
+// type declared (1 becomes 1.0 for float, '5' 5 for int, 1 true for bool)
+// and an object with __toString() a string, while a value the type
+// neither takes nor converts (null, an array, an object of another class)
+// is a TypeError and never reaches the condition. So only a declared type
+// with a scalar member converts, and only a member of t it does not take
+// as it is: a scalar, or an object that may be Stringable where string is
+// declared. For every other parameter the entry kept is what the
+// parameter held.
+func mayCoerce(t, declared types.Type, h types.Hierarchy) bool {
+	if types.IsSubtype(t, declared, h) {
+		return false
+	}
+	scalar, str := false, false
+	for _, m := range types.Members(declared) {
+		switch m.(type) {
+		case types.String, types.StringLit, types.ClassString, types.Bytes:
+			scalar, str = true, true
+		case types.Int, types.Float, types.FloatLit, types.Bool, types.BoolLit:
+			scalar = true
+		}
+	}
+	if !scalar {
+		return false
+	}
+	var converts func(m types.Type) bool
+	converts = func(m types.Type) bool {
+		switch m := m.(type) {
+		case types.Int, types.Float, types.FloatLit, types.String, types.StringLit, types.ClassString,
+			types.Bytes, types.Bool, types.BoolLit, types.Mixed:
+			return true
+		case types.Param:
+			if m.Bound == nil {
+				return true
+			}
+			for _, b := range types.Members(m.Bound) {
+				if converts(b) {
+					return true
+				}
+			}
+			return false
+		case types.Intersection:
+			for _, p := range m.Types {
+				if converts(p) {
+					return true
+				}
+			}
+			return false
+		default:
+			return str && mayBeStringable(m, h)
+		}
+	}
+	for _, m := range types.Members(t) {
+		if !types.IsSubtype(m, declared, h) && converts(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// mayBeStringable reports an object type that may have __toString(): one
+// of a class that is Stringable, or that a subclass may make so (any but
+// a final class: an enum, a Closure), or of no class the type names.
+func mayBeStringable(m types.Type, h types.Hierarchy) bool {
+	class := func(name string) bool {
+		return types.IsSubtype(types.NewClass(name), types.NewClass("Stringable"), h) || !h.IsFinalByKeyword(name)
+	}
+	switch m := m.(type) {
+	case types.Class:
+		return class(m.Name)
+	case types.Static:
+		return m.Of == nil || class(m.Of.Name)
+	case types.This:
+		return m.Of == nil || class(m.Of.Name)
+	case types.Callable:
+		return !m.Closure
+	case types.Object, types.ObjectShape, types.Intersection, types.Iterable, types.Param:
+		return true
+	}
+	return false
 }
 
 // boundFitting is what PHPStan infers for a type parameter bounded by
