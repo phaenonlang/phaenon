@@ -59,7 +59,48 @@ func (x *fnCtx) expr(e ast.Expr, env *state, expected types.Type) types.Type {
 	if observe := x.c.opts.Observe; observe != nil && e != nil {
 		observe(x.file, e, t)
 	}
+	if len(explicitTypeArgs(e)) > 0 {
+		x.noteExplicit(e, t)
+	}
 	return t
+}
+
+// explicitTypeArgs are the type arguments written at a `new` or a call,
+// none for any other expression.
+func explicitTypeArgs(e ast.Expr) []ast.TypeExpr {
+	switch e := e.(type) {
+	case *ast.New:
+		return e.TypeArgs
+	case *ast.Call:
+		return e.TypeArgs
+	case *ast.MethodCall:
+		return e.TypeArgs
+	case *ast.StaticCall:
+		return e.TypeArgs
+	}
+	return nil
+}
+
+// noteExplicit records the type of a `new` or a call written with explicit
+// type arguments (program.File.Explicit), which the emitter says to
+// PHPStan where it erases the arguments. A pass that gives the expression
+// another type than an earlier one leaves it without a type: a @var holds
+// one type, and a wrong one hides from PHPStan what it would have found.
+// settleExplicit takes the type away where a finding lies inside.
+func (x *fnCtx) noteExplicit(e ast.Expr, t types.Type) {
+	f := x.file
+	if f == nil {
+		return
+	}
+	if f.Explicit == nil {
+		f.Explicit = map[ast.Expr]types.Type{}
+	}
+	switch prev, seen := f.Explicit[e]; {
+	case !seen:
+		f.Explicit[e] = t
+	case prev != nil && !types.Equal(prev, t):
+		f.Explicit[e] = nil
+	}
 }
 
 func (x *fnCtx) exprType(e ast.Expr, env *state, expected types.Type) types.Type {

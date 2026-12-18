@@ -1,0 +1,304 @@
+// Explicit type arguments are erased (design/generics.md §2.3, §3.4):
+// `new Box<string>(strtolower($s))` compiles to `new Box(strtolower($s))`,
+// of which PHPStan would infer a Box<lowercase-string> and refuse it where
+// a Box<string> is expected. Above an assignment to a variable that is a
+// statement of its own and above a `return`, the emitter writes the type
+// the checker gave the expression as a @var, which PHPStan reads, whatever
+// PHPStan would infer of the erased call. Every other place gets none
+// (explicit.go): the second half of the file, where each value is one
+// PHPStan infers narrower than its type argument, used where PHPStan
+// takes the difference.
+
+declare(strict_types=1);
+
+final class Box<T> {
+    __construct(public T $v) {}
+
+    with<U>(U $u): Box<U> => new Box($u);
+
+    static of<U>(U $u): Box<U> => new Box($u);
+
+    static self<U>(U $u): static => new static($u);
+}
+
+/**
+ * @return Box<T>
+ */
+function wrap<T>(T $v): Box { return new Box($v); }
+
+/**
+ * @return ?T
+ */
+function firstOf<T>(list<T> $xs): mixed { return $xs[0] ?? null; }
+
+/**
+ * @return T
+ */
+function id<T>(T $v): mixed { return $v; }
+
+function takes(Box<string> $b): void {}
+
+/** @param Box<string> $b */
+function len(Box $b): int { return strlen($b->v); }
+
+final class Pair<A, B> {
+    __construct(public A $a, public B $b) {}
+}
+
+/**
+ * @return Pair<A, B>
+ */
+function pair<A, B>(A $a, B $b): Pair { return new Pair($a, $b); }
+
+/**
+ * @return Box<T>
+ */
+function wrap2<T>(T $v, int $n): Box { return new Box($v); }
+
+/**
+ * @return ($flag is true ? Box<T> : null)
+ */
+function maybe<T>(T $v, bool $flag): ?Box { return $flag ? new Box($v) : null; }
+
+class User {}
+
+final class Admin extends User {}
+
+function takesUser(Box<User> $b): void {}
+
+/** @param list<Box<string>> $l */
+function takesList(array $l): void {}
+
+function takesNested(Box<Box<string>> $b): void {}
+
+function takesInt(Box<int> $b): void {}
+
+function takesInts(Box<list<int>> $b): void {}
+
+// ---------------------------------------------------------------- a tag
+
+final class Maker {
+    made(string $s): Box<string> => new Box<string>(strtolower($s));
+
+    oneLine(string $s): Box<string> { return new Box<string>(strtolower($s)); }
+
+    calls(Box<int> $o, ?Box<int> $maybe, string $s): void {
+        $b = $o->with<string>(strtolower($s));
+        takes($b);
+        $c = Box::of<string>(strtolower($s));
+        takes($c);
+        $d = $maybe?->with<string>(strtolower($s));
+        if ($d !== null) {
+            takes($d);
+        }
+    }
+}
+
+/**
+ * @param list<int> $xs
+ */
+function places(string $s, int $k, array $xs): Box<string> {
+    for ($i = 0; $i < $k; $i++) {
+        $b = new Box<string>(strtolower($s));
+        takes($b);
+    }
+    foreach ($xs as $x) {
+        $b = wrap<string>(strtolower($s) . $x);
+        takes($b);
+    }
+    try {
+        $t = new Box<string>(strtolower($s));
+        takes($t);
+    } catch (\RuntimeException $e) {
+        $t = new Box<string>(strtolower($e->getMessage()));
+        takes($t);
+    }
+    $f = function () use ($s): Box<string> {
+        $b = new Box<string>(strtolower($s));
+        takes($b);
+        return new Box<string>(strtolower($s));
+    };
+    takes($f());
+    if ($k > 0)
+        $u = new Box<string>(strtolower($s));
+    else
+        $u = new Box<string>('');
+    takes($u);
+    switch ($k) {
+        case 1:
+            $w = (new Box<string>(strtolower($s)));
+            takes($w);
+            break;
+    }
+    // a comment is no docblock
+    $n = firstOf<string>([strtolower($s)]);
+    if ($n !== null) {
+        echo $n;
+    }
+    $l = id<list<int>>([1, 2]);
+    echo count($l);
+    return wrap<string>(strtolower($s));
+}
+
+function more(string $s, int $k, Admin $admin): void {
+    // the comment above the statement is the author's word on its line,
+    // and the tag goes above it
+    // @phpstan-ignore argument.type
+    $g = wrap<int|string>(len(new Box<string>(strtolower($s))));
+    echo $g->v;
+    // a conditional return type, resolved
+    $mb = maybe<string>(strtolower($s), $k > 0);
+    if ($mb !== null) {
+        takes($mb);
+    }
+    // the class as it is declared
+    $u = new Box<user>($admin);
+    takesUser($u);
+}
+
+// The type arguments of a call inside another are erased too: the tag
+// says the whole.
+function nested(string $s): void {
+    $b = wrap<Box<string>>(new Box<string>(strtolower($s)));
+    takesNested($b);
+    $c = wrap<Box<string>>(wrap<string>(strtolower($s)));
+    takesNested($c);
+    $d = new Box<Box<string>>(new Box<string>(strtolower($s)));
+    takesNested($d);
+}
+
+function nestedReturn(string $s): Box<Box<string>> {
+    return wrap<Box<string>>(new Box<string>(strtolower($s)));
+}
+
+// Values PHPStan infers narrower than the checker does: the tag is written
+// whatever either infers of the erased call.
+function narrower(string $s, int $k): void {
+    $up = new Box<string>(strtoupper($s));
+    takes($up);
+    $sv = new Box<string>(strval($k));
+    takes($sv);
+    $ri = new Box<int>(random_int(1, 6));
+    takesInt($ri);
+    $rg = new Box<list<int>>(range(1, 3));
+    takesInts($rg);
+    // and one PHPStan infers as the tag says
+    $same = new Box<string>($s);
+    takes($same);
+}
+
+$top = new Box<string>(strtolower(PHP_OS));
+takes($top);
+
+// ---------------------------------------------------------------- none
+
+const BOXED = new Box<string>('a');
+
+final class Holder {
+    private Box<string> $p;
+    private static ?Box<string> $sp = null;
+
+    __construct(string $s) {
+        // a property and a static property
+        $this->p = new Box<string>($s);
+        self::$sp = new Box<string>($s);
+    }
+
+    get(): Box<string> => $this->p;
+
+    static sp(): ?Box<string> => self::$sp;
+}
+
+function none(string $s, int $k, ?Box<string> $maybe): void {
+    /** what the author wrote */
+    $a = new Box<string>(strtolower($s));
+    echo $a->v;
+    $l = [new Box<string>(strtolower($s))];
+    echo count($l);
+    $t = $k > 0 ? new Box<string>(strtolower($s)) : new Box<string>('');
+    echo $t->v;
+    $q = $maybe ?? new Box<string>(strtolower($s));
+    echo $q->v;
+    $m = match ($k) {
+        1 => new Box<string>(strtolower($s)),
+        default => new Box<string>(''),
+    };
+    echo $m->v;
+    echo strlen(new Box<string>(strtolower($s))->v);
+    $v = new Box<string>(strtolower($s))->v;
+    echo $v;
+    $maybe ??= new Box<string>(strtolower($s));
+    echo $maybe->v;
+    [$x] = [new Box<string>(strtolower($s))];
+    echo $x->v;
+    $arr = [];
+    $arr[0] = new Box<string>(strtolower($s));
+    echo count($arr);
+    echo ($i = new Box<string>(strtolower($s)))->v;
+    echo $i->v;
+    $c1 = $c2 = new Box<string>(strtolower($s));
+    echo $c1->v, $c2->v;
+    $f = fn(): object => new Box<string>(strtolower($s));
+    echo $f()::class;
+    $g = function () use ($s): object { return new Box<string>(strtolower($s)); };
+    echo $g()::class;
+    static $sv = new Box<string>('a');
+    echo $sv instanceof Box ? 1 : 0;
+    $z = 1; $y = new Box<string>(strtolower($s));
+    echo $y->v, $z;
+    /* c */ $w = new Box<string>(strtolower($s));
+    echo $w->v;
+    if ($k > 2) { $n = new Box<string>(strtolower($s)); echo $n->v; }
+    switch ($k) {
+        case 3: $o = new Box<string>(strtolower($s)); echo $o->v; break;
+    }
+    $plain = wrap(strtolower($s));
+    echo $plain->v;
+    $fc = wrap<string>(...);
+    echo $fc(strtolower($s))->v;
+    $pa = wrap2<string>(?, 1);
+    echo $pa(strtolower($s))->v;
+    $st = Box::self<string>(strtolower($s));
+    echo $st::class;
+    $mx = id<mixed>(strtolower($s));
+    echo $mx === $s ? 1 : 0;
+    $p = pair<string>(strtolower($s), new class {
+        public int $n = 1;
+    });
+    echo $p->a, $p->b->n;
+}
+
+function ignoredReturn(string $s): Box<string> {
+    // @phpstan-ignore return.type
+    return new Box<string>(strtolower($s));
+}
+
+function ignoredOnItsLine(string $s): Box<string> {
+    return new Box<string>(strtolower($s)); // @phpstan-ignore return.type
+}
+
+trait Lowers {
+    lowered(string $s): string {
+        $b = new Box<string>(strtolower($s));
+        return $b->v;
+    }
+}
+
+final class UsesLowers {
+    use Lowers;
+}
+
+/**
+ * @return Box<string>
+ */
+function authorsReturn(string $s): Box {
+    /** @var Box<string> */
+    return new Box<string>(strtolower($s));
+}
+
+/**
+ * @param T $v
+ */
+function generic<T>(T $v): Box<T> {
+    return new Box<T>($v);
+}

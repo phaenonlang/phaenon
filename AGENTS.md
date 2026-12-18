@@ -64,7 +64,7 @@ internal/docblock     PHPDoc tags and the PHPStan/Psalm type grammar
 internal/types        the type lattice (PHPStan semantics): subtyping, narrowing, printing
 internal/program      program model: project files, Composer vendor code (lazy), stubs + overlay
 internal/checker      the type checker behind `phn check`; a withdrawn is/as reported as P1001 with the PHP test phn fmt writes for it (typetest.go); each finding's kind, and the extra checks `"extra-checks": false` leaves out (kinds.go), with what proves one (extra.go)
-internal/emit         patch-based emitter: PER Coding Style 3.0 layout of what it writes (D22), the line map; generics erasure, the `public function` of a method head
+internal/emit         patch-based emitter: PER Coding Style 3.0 layout of what it writes (D22), the line map; generics erasure, the `public function` of a method head, the @var that says an erased explicit type argument to PHPStan (explicit.go)
 internal/linemap      the `// phaenon-map v1 …` comment every compiled file ends with: parse, write, lookups
 internal/format       `phn fmt`'s first layer: the withdrawn spellings rewritten and Phaenon's words written in lower case (respell.go), Phaenon's layout (spaces for tabs, migrate's braces and docblocks, the spacing of Phaenon's syntax)
 internal/tabs         the tabs Phaenon forbids (D21: outside strings and comments' text), found for P1005 and replaced by migrate and fmt

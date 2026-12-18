@@ -102,8 +102,13 @@ class ReflectionEnum extends ReflectionClass
     /** @param T|class-string<T> $objectOrClass */
     public function __construct(object|string $objectOrClass) {}
 
-    /** @return list<ReflectionEnumUnitCase> */
+    // The cases of a backed enum are ReflectionEnumBackedCase, which
+    // reads their values; a pure enum's are ReflectionEnumUnitCase.
+    /** @return (T is BackedEnum ? list<ReflectionEnumBackedCase> : list<ReflectionEnumUnitCase>) */
     public function getCases(): array {}
+
+    /** @return (T is BackedEnum ? ReflectionEnumBackedCase : ReflectionEnumUnitCase) */
+    public function getCase(string $name): ReflectionEnumUnitCase {}
 }
 
 /**

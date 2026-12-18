@@ -402,8 +402,30 @@ class RecursiveRegexIterator extends RegexIterator implements RecursiveIterator
  */
 class SplDoublyLinkedList implements Iterator, Countable, ArrayAccess, Serializable
 {
-    // An index outside the list throws: TValue, not ArrayAccess's
-    // TValue|null, as PHPStan's stub says.
+    /** @param TValue $value */
+    public function add(int $index, mixed $value): void {}
+
+    // An empty list throws (RuntimeException), and so does an index
+    // outside it (OutOfRangeException): what comes back is a value of the
+    // list, TValue, not ArrayAccess's TValue|null, as PHPStan's stub says.
+    /** @return TValue */
+    public function pop(): mixed {}
+
+    /** @return TValue */
+    public function shift(): mixed {}
+
+    /** @param TValue $value */
+    public function push(mixed $value): void {}
+
+    /** @param TValue $value */
+    public function unshift(mixed $value): void {}
+
+    /** @return TValue */
+    public function top(): mixed {}
+
+    /** @return TValue */
+    public function bottom(): mixed {}
+
     /**
      * @param int $index
      * @return TValue
@@ -416,6 +438,19 @@ class SplDoublyLinkedList implements Iterator, Countable, ArrayAccess, Serializa
  * @extends SplDoublyLinkedList<TValue>
  */
 class SplQueue extends SplDoublyLinkedList
+{
+    /** @param TValue $value */
+    public function enqueue(mixed $value): void {}
+
+    /** @return TValue */
+    public function dequeue(): mixed {}
+}
+
+/**
+ * @template TValue
+ * @extends SplDoublyLinkedList<TValue>
+ */
+class SplStack extends SplDoublyLinkedList
 {
 }
 

@@ -105,6 +105,34 @@ func ParseExpr(src []byte, mode lexer.Mode) (expr ast.Expr, err error) {
 	return e, nil
 }
 
+// ParseType parses a Phaenon type standing alone, as a declaration writes
+// it: a parameter's, a return's or a property's. alias reads it as the
+// right-hand side of a `type` declaration, the one place a shape is
+// syntax. phn migrate asks it whether a type it is about to write reads
+// back.
+func ParseType(src []byte, alias bool) (t ast.TypeExpr, err error) {
+	p := &Parser{src: src, toks: lexer.Tokenize(src, lexer.ModePhaenon), mode: lexer.ModePhaenon, shapes: alias}
+	p.i = -1
+	p.advance()
+	defer func() {
+		if r := recover(); r != nil {
+			if b, ok := r.(bailout); ok {
+				t, err = nil, p.firstError(b.err)
+				return
+			}
+			panic(r)
+		}
+	}()
+	t = p.typeExpr()
+	if !p.at(token.EOF) {
+		p.errorf("unexpected %s after the type", p.describe())
+	}
+	if p.misplaced != nil {
+		return nil, p.misplaced
+	}
+	return t, nil
+}
+
 // ------------------------------------------------------------------ token stream
 
 func (p *Parser) tok() token.Token { return p.toks[p.i] }
@@ -212,8 +240,10 @@ func lineBreaks(src []byte) int {
 	return n
 }
 
-func (p *Parser) describe() string {
-	t := p.tok()
+func (p *Parser) describe() string { return p.describeToken(p.tok()) }
+
+// describeToken names the token t in an error.
+func (p *Parser) describeToken(t token.Token) string {
 	if t.Kind == token.EOF {
 		return "end of file"
 	}
@@ -419,31 +449,100 @@ func (p *Parser) typeExpr() ast.TypeExpr {
 
 // unionMember parses a type, a parenthesised intersection (A&B) or, in
 // Phaenon, a tuple (A, B).
+//
+// In Phaenon the two begin alike: `(A&B)|null` is PHP's group, `(A&B, C)`
+// a tuple whose first element is an intersection. Any type may be a
+// tuple's first element (design/collections.md §2.4), so the parser reads
+// one and lets the token after it decide: a comma makes the tuple, and
+// anything else closes PHP's group, whose content is then held to what a
+// group holds (group). The decision needs no second reading, so a type
+// costs what its length does however deep its parentheses go.
 func (p *Parser) unionMember() ast.TypeExpr {
-	start := p.tok().Start
-	if p.at(token.Kind('(')) && !p.atClosureTypeStart() {
-		p.next()
-		var first ast.TypeExpr
-		if p.mode == lexer.ModePhaenon && p.at(token.Kind('?')) {
-			first = p.typeExpr() // a tuple whose first element is nullable: (?T, string)
-		} else {
-			first = p.singleType()
-		}
-		if p.mode == lexer.ModePhaenon && p.at(token.Kind(',')) {
-			tt := &ast.TupleType{Elems: []ast.TypeExpr{first}}
-			for p.accept(token.Kind(',')) {
-				tt.Elems = append(tt.Elems, p.typeExpr())
-			}
-			p.expect(token.Kind(')'))
-			tt.S = p.span(start)
-			return tt
-		}
-		t := p.intersectionRest(start, first, true)
+	start, open := p.tok().Start, p.i
+	if !p.at(token.Kind('(')) || p.atClosureTypeStart() {
+		return p.singleType()
+	}
+	p.next()
+	if p.mode != lexer.ModePhaenon {
+		t := p.intersectionRest(start, p.singleType(), true)
 		p.expect(token.Kind(')'))
 		t.S = p.span(start)
 		return t
 	}
-	return p.singleType()
+	first := p.typeExpr()
+	if p.at(token.Kind(',')) {
+		tt := &ast.TupleType{Elems: []ast.TypeExpr{first}}
+		for p.accept(token.Kind(',')) {
+			tt.Elems = append(tt.Elems, p.typeExpr())
+		}
+		p.expect(token.Kind(')'))
+		tt.S = p.span(start)
+		return tt
+	}
+	return p.group(start, open, first)
+}
+
+// group closes the parenthesised intersection that opened at start, whose
+// content unionMember read as a type and found no comma after. A group
+// holds named types joined by `&`, as PHP's `(A&B)`; in Phaenon one alone
+// is a parenthesised type, `(A)`, and the first may be nullable, `(?A)`.
+// Read as a type, the content may be more than that: a union, or a
+// parenthesis of its own. Each is the syntax error it is in PHP, reported
+// where a group's grammar stops: at the inner `(`, where it expects a name,
+// or at the first `|`, where it expects the `)`. Where groups nest, as in
+// ((A|B)) or (((A))), the innermost that is wrong is the one reported; php
+// stops at the second `(`, which in Phaenon may open a tuple. open is the
+// index of the group's `(` among the tokens.
+func (p *Parser) group(start, open int, first ast.TypeExpr) ast.TypeExpr {
+	inner := first
+	switch t := first.(type) {
+	case *ast.UnionType:
+		inner = t.Types[0]
+	case *ast.IntersectionType:
+		if !t.Parenthesised {
+			inner = t.Types[0]
+		}
+	}
+	if t, ok := inner.(*ast.IntersectionType); ok && t.Parenthesised || isTuple(inner) {
+		paren := p.tokenFrom(open, inner.Span().Start, token.Kind('('))
+		p.errorAt(paren, "unexpected %s, expecting name", p.describeToken(paren))
+	}
+	var it *ast.IntersectionType
+	switch t := first.(type) {
+	case *ast.UnionType:
+		bar := p.tokenFrom(open, t.Types[0].Span().End, token.Kind('|'))
+		p.errorAt(bar, "unexpected %s, expecting %s", p.describeToken(bar), describeKind(token.Kind(')')))
+	case *ast.IntersectionType:
+		it = t
+		it.Parenthesised = true
+	default:
+		// `(?A&B)`: the nullable type ended the type, and its `&` is the
+		// group's, as it was before.
+		it = p.intersectionRest(start, first, true)
+	}
+	p.expect(token.Kind(')'))
+	it.S = p.span(start)
+	return it
+}
+
+func isTuple(t ast.TypeExpr) bool {
+	_, ok := t.(*ast.TupleType)
+	return ok
+}
+
+// tokenFrom returns the first token of kind k that starts at or after the
+// offset off, among those read so far from the token at index from on, which
+// starts at or before off. The search starts there and not at the file's
+// first token: a group's error is also met where the parser only tries a
+// reading, as `$x < (A | B)` is tried as type arguments, and a search from
+// the start of the file would make each such line cost the file's length.
+func (p *Parser) tokenFrom(from, off int, k token.Kind) token.Token {
+	for j := from; j < p.i; j++ {
+		if t := p.toks[j]; t.Start >= off && t.Kind == k {
+			return t
+		}
+	}
+	return p.tok()
 }
 
 func (p *Parser) intersectionRest(start int, first ast.TypeExpr, parenthesised bool) *ast.IntersectionType {

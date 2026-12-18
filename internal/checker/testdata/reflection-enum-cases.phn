@@ -1,0 +1,60 @@
+namespace ReflectionEnumCases;
+
+use ReflectionEnum;
+use ReflectionEnumBackedCase;
+use UnitEnum;
+
+// ReflectionEnum::getCases() and getCase() of a backed enum give
+// ReflectionEnumBackedCase, which reads a case's value; of a pure enum,
+// ReflectionEnumUnitCase, which does not; of an enum not known, either.
+// Plain PHP, so that PHPStan reads this file as written.
+
+enum Code: string
+{
+    case A = 'a';
+}
+
+enum Pure
+{
+    case X;
+}
+
+/**
+ * @return list<int|string>
+ */
+function values(): array
+{
+    $out = [];
+    foreach ((new ReflectionEnum(Code::class))->getCases() as $case) {
+        $out[] = $case->getBackingValue();
+    }
+
+    return $out;
+}
+
+function value(): int|string
+{
+    return (new ReflectionEnum(Code::A))->getCase('A')->getBackingValue();
+}
+
+/**
+ * @return array<ReflectionEnumBackedCase>
+ */
+function backedCases(): array
+{
+    return (new ReflectionEnum(Code::class))->getCases();
+}
+
+function pureCase(): int|string
+{
+    return (new ReflectionEnum(Pure::X))->getCase('X')->getBackingValue(); // want P2006
+}
+
+/**
+ * @param class-string<UnitEnum> $class
+ * @return array<ReflectionEnumBackedCase>
+ */
+function notKnown(string $class): array
+{
+    return (new ReflectionEnum($class))->getCases(); // want P2202
+}

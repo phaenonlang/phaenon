@@ -1,0 +1,30 @@
+namespace App\Tuples;
+
+interface Admission {}
+interface GateError {}
+interface Tagged {}
+
+/**
+ * Positional shapes are tuples whatever their first entry is (design/
+ * collections.md §2.4). A spelling the parser would refuse is not written,
+ * and its tag stays with a note: the docblock reader takes `?int|string`,
+ * which PHPStan does not, and the spelling keeps the `?` it cannot have.
+ */
+final class Gate
+{
+    __construct(private readonly Admission|GateError $outcome) {}
+
+    gate(): (Admission|GateError, string) => [$this->outcome, 'x'];
+
+    take((int|string, string) $union, list<(Admission&Tagged, string)> $intersections, ((Admission&Tagged)|null, string) $dnf, (?int, string) $nullable, ((int|string, string), int) $nested, (Closure(int): string, int) $closure, (list<int>, string)|null $maybe): void {}
+
+    /** @param ?int|string $key */
+    refused(int|string|null $key): void {}
+}
+
+/**
+ * @template T of ?\Countable|\Stringable
+ * @param T $value
+ * @return T
+ */
+function same($value) => $value;

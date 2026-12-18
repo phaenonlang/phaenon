@@ -1,0 +1,42 @@
+namespace ErrorGetLast;
+
+// error_get_last() returns null where no error was reported, and else the
+// error's level, message, file and line, with the backtrace of a fatal
+// error where PHP keeps one (fatal_error_backtraces, PHP 8.5), as PHP
+// builds the array. Plain PHP, so that PHPStan reads this file as written.
+
+function lastError(): string
+{
+    $error = error_get_last();
+
+    return 'failed: ' . ($error['message'] ?? 'unknown error');
+}
+
+function interrupted(): bool
+{
+    $error = error_get_last();
+
+    return null !== $error && str_contains($error['message'], 'Interrupted system call');
+}
+
+function where(): string
+{
+    $error = error_get_last();
+    if (null === $error) {
+        return '';
+    }
+
+    return $error['file'] . ':' . $error['line'] . ' (' . $error['type'] . ')';
+}
+
+function level(): string
+{
+    $error = error_get_last();
+
+    return $error['type'] ?? ''; // want P2202
+}
+
+function maybeNoError(): string
+{
+    return error_get_last()['message']; // want P2302, P2202
+}
