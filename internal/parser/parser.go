@@ -105,6 +105,34 @@ func ParseExpr(src []byte, mode lexer.Mode) (expr ast.Expr, err error) {
 	return e, nil
 }
 
+// ParseType parses a Phaenon type standing alone, as a declaration writes
+// it: a parameter's, a return's or a property's. alias reads it as the
+// right-hand side of a `type` declaration, the one place a shape is
+// syntax. phn migrate asks it whether a type it is about to write reads
+// back.
+func ParseType(src []byte, alias bool) (t ast.TypeExpr, err error) {
+	p := &Parser{src: src, toks: lexer.Tokenize(src, lexer.ModePhaenon), mode: lexer.ModePhaenon, shapes: alias}
+	p.i = -1
+	p.advance()
+	defer func() {
+		if r := recover(); r != nil {
+			if b, ok := r.(bailout); ok {
+				t, err = nil, p.firstError(b.err)
+				return
+			}
+			panic(r)
+		}
+	}()
+	t = p.typeExpr()
+	if !p.at(token.EOF) {
+		p.errorf("unexpected %s after the type", p.describe())
+	}
+	if p.misplaced != nil {
+		return nil, p.misplaced
+	}
+	return t, nil
+}
+
 // ------------------------------------------------------------------ token stream
 
 func (p *Parser) tok() token.Token { return p.toks[p.i] }

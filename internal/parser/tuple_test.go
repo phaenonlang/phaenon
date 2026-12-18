@@ -216,6 +216,43 @@ func TestParenthesisedTypeErrors(t *testing.T) {
 	}
 }
 
+// TestParseType: a type standing alone parses as a declaration reads it,
+// to its end; a shape only as the right-hand side of a `type` declaration.
+func TestParseType(t *testing.T) {
+	for _, c := range []struct {
+		src   string
+		alias bool
+		want  string // the tree, or the error's message
+	}{
+		{"(int|string, string)", false, "tuple(union(int, string), string)"},
+		{"list<((A&B)|null, C)>", false, "list<tuple(union(group(A, B), null), C)>"},
+		{"(A&B)|null", false, "union(group(A, B), null)"},
+		{"Closure(int, string...): ?static", false, "Closure(int, string): ?static"},
+		{"class<Foo>|null", false, "union(class<Foo>, null)"},
+		{"?int|string", false, `unexpected token "|" (|) after the type`},
+		{"A&B|null", false, `unexpected token "|" (|) after the type`},
+		{"(A|B)", false, `unexpected token "|" (|), expecting ")"`},
+		{"array{id: int}", true, "array{id: int}"},
+		{"array{id: int}", false, misplacedShape},
+	} {
+		got, err := ParseType([]byte(c.src), c.alias)
+		s := ""
+		if err != nil {
+			var perr *Error
+			if errors.As(err, &perr) {
+				s = perr.Msg
+			} else {
+				s = err.Error()
+			}
+		} else {
+			s = typeTree([]byte(c.src), got)
+		}
+		if s != c.want {
+			t.Errorf("%s (alias %v): %s, want %s", c.src, c.alias, s, c.want)
+		}
+	}
+}
+
 // A comparison with a parenthesis, `$x < (A | B)`, is first tried as type
 // arguments, where the parenthesis reads as a group holding a union: the
 // error that ends the try must cost the group's length, not the file's.
