@@ -1,0 +1,178 @@
+// `??`, isset() and empty() read the whole chain of properties and offsets
+// they are given as isset() reads it: a null on the way makes the operand
+// null without a warning, `$r->unit->value ?? 'none'` with $r null is
+// 'none'. A property of the chain is reported as a plain read reports it,
+// but for that null; a call on the way is evaluated as anywhere else, and
+// a method of null throws. A write through `??=` writes the chain, which
+// a null on the way refuses. After a `?->`, an offset of the member is
+// skipped with the rest of the chain, as a property of it is, where the
+// member itself is never null: in a loop, on the pass that reads it.
+namespace App;
+
+enum Unit: string
+{
+    case Metre = 'm';
+}
+
+final class Reading
+{
+    public ?Reading $previous = null;
+    /** @var array<string, Reading> */
+    public array $byName = [];
+
+    public function __construct(public readonly Unit $unit)
+    {
+    }
+
+    public function earlier(): ?Reading
+    {
+        return $this->previous;
+    }
+}
+
+final class Gauge
+{
+    /** @var list<Reading>|null */
+    public ?array $history = null;
+    public ?Unit $unit = null;
+}
+
+final class Sensor
+{
+    /**
+     * @param array<string, Reading>|null $named
+     * @param list<Reading> $history
+     * @param list<?Reading> $gaps
+     */
+    public function __construct(
+        public readonly ?Reading $reading,
+        public readonly ?array $named = null,
+        public readonly array $history = [],
+        public readonly array $gaps = [],
+    ) {
+    }
+
+    /**
+     * @return list<Reading>
+     */
+    public function history(): array
+    {
+        return $this->history;
+    }
+}
+
+function nullableRoot(?Reading $r): string
+{
+    return $r->unit->value ?? 'none';
+}
+
+function threeLinks(?Sensor $h): string
+{
+    return $h->reading->unit->value ?? 'none';
+}
+
+function nullableMiddle(Sensor $h): string
+{
+    return $h->reading->unit->value ?? 'none';
+}
+
+function inIsset(?Sensor $h): bool
+{
+    return isset($h->reading->unit->value);
+}
+
+function inEmpty(?Sensor $h): bool
+{
+    return empty($h->reading->unit->value);
+}
+
+function offsetOfANullableArray(Sensor $h): ?Unit
+{
+    return $h->named['k']->unit ?? null;
+}
+
+function propertyAfterAnOffset(?Reading $r): string
+{
+    return $r->byName['a']->unit->value ?? 'none';
+}
+
+function nullsafeOnTheWay(?Sensor $h): string
+{
+    return $h?->reading->unit->value ?? 'none';
+}
+
+function nullsafeOffset(?Sensor $h): ?Unit
+{
+    return $h?->history[0]->unit;
+}
+
+function nullsafeOffsetOfACall(?Sensor $h): ?Unit
+{
+    return $h?->history()[0]->unit;
+}
+
+function methodOnTheWay(?Reading $r): string
+{
+    return $r->earlier()->unit->value ?? 'none'; // want P2105
+}
+
+function methodOfANullableMember(Sensor $h): ?Unit
+{
+    return $h->reading->earlier()->unit ?? null; // want P2105
+}
+
+function plainRead(?Reading $r): string
+{
+    return $r->unit->value; // want P2105
+}
+
+function keyInsideTheChain(Sensor $h, ?Reading $r): ?Reading
+{
+    return $h->named[$r->unit->value] ?? null; // want P2105
+}
+
+function writeThroughCoalesceAssign(?Sensor $h): void
+{
+    $h->reading->previous ??= new Reading(Unit::Metre); // want P2105, P2105
+}
+
+function receiverOnlyNull(): ?Unit
+{
+    $r = null;
+
+    return $r->previous->unit ?? null; // want P2105, P2202
+}
+
+function unknownPropertyOnTheWay(Reading $r): mixed
+{
+    return $r->nope->value ?? null; // want P2005
+}
+
+function nullableElement(?Sensor $h): ?Unit
+{
+    return $h?->gaps[0]->unit; // want P2105
+}
+
+function offsetOnALaterPass(?Sensor $h, ?Gauge $l): mixed
+{
+    $x = $h;
+    $out = null;
+    for ($i = 0; $i < 2; $i++) {
+        $out = $x?->history[0]; // want P2302
+        $x = $l;
+    }
+
+    return $out;
+}
+
+function propertyOnALaterPass(?Reading $r, ?Gauge $l): mixed
+{
+    $x = $r;
+    $out = null;
+    for ($i = 0; $i < 2; $i++) {
+        $out = $x?->unit->value; // want P2105
+        $x = $l;
+    }
+
+    return $out;
+}

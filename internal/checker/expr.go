@@ -268,7 +268,7 @@ func (x *fnCtx) lenientRead(e ast.Expr, env *state, quiet bool) types.Type {
 	case *ast.PropertyFetch:
 		x.quietOffsets++
 		defer func() { x.quietOffsets-- }()
-		return x.propertyFetch(e, env, true)
+		return x.propertyFetchIn(e, env, true, quiet)
 	case *ast.StaticPropertyFetch:
 		x.quietOffsets++
 		defer func() { x.quietOffsets-- }()
@@ -1149,7 +1149,33 @@ func runsBody(c *program.Class, m *program.Method) bool {
 // ------------------------------------------------------------------ members
 
 func (x *fnCtx) propertyFetch(e *ast.PropertyFetch, env *state, lenient bool) types.Type {
-	delete(x.skippedChain, e) // a mark of an earlier pass over a loop: this one decides
+	return x.propertyFetchIn(e, env, lenient, false)
+}
+
+// quietReceiver reads the object of a property that `??`, isset() or
+// empty() reads: PHP fetches each property and offset of the chain as
+// isset() does, so a null on the way, `$a->b->c ?? $d` with $a->b null,
+// makes the whole operand null without a warning. A property of the chain
+// is reported as a plain read reports it, but for that null (PHPStan
+// forgives it there too, and no more); an offset reads quietly, as it
+// does at the end of the chain. A call is evaluated as anywhere else: a
+// method of null throws, and its own receiver is read as usual.
+func (x *fnCtx) quietReceiver(e ast.Expr, env *state) types.Type {
+	switch o := e.(type) {
+	case *ast.Paren:
+		return x.quietReceiver(o.Expr, env)
+	case *ast.PropertyFetch:
+		return x.propertyFetchIn(o, env, false, true)
+	case *ast.Index:
+		return x.lenientRead(o, env, true)
+	}
+	return x.expr(e, env, nil)
+}
+
+// propertyFetchIn is propertyFetch, with quiet for a property that `??`,
+// isset() or empty() reads, or one on the way to it (quietReceiver).
+func (x *fnCtx) propertyFetchIn(e *ast.PropertyFetch, env *state, lenient, quiet bool) types.Type {
+	x.forgetChainMarks(e)
 	x.prematureRead(e, env)
 	if key, ok := x.pathKey(e); ok {
 		if t, ok := env.getPath(key); ok {
@@ -1168,7 +1194,12 @@ func (x *fnCtx) propertyFetch(e *ast.PropertyFetch, env *state, lenient bool) ty
 			return t
 		}
 	}
-	obj := x.expr(e.Object, env, nil)
+	var obj types.Type
+	if quiet {
+		obj = x.quietReceiver(e.Object, env)
+	} else {
+		obj = x.expr(e.Object, env, nil)
+	}
 	if x.skippedChain[e.Object] {
 		return x.skipChain(e) // `$n?->a()->b` with $n null: reported at the ?->
 	}
@@ -1181,6 +1212,13 @@ func (x *fnCtx) propertyFetch(e *ast.PropertyFetch, env *state, lenient bool) ty
 		return types.TMixed
 	}
 	x.propertyThrows(types.StripNull(obj), name)
+	if quiet && !e.NullSafe && types.IsNullable(obj) && !types.IsMixed(obj) {
+		if _, isNull := obj.(types.Null); !isNull {
+			// A null on the way is the operand's null (quietReceiver); a
+			// receiver that is never anything else is still reported.
+			return types.Nullable(x.propertyType(types.StripNull(obj), name, e, env, lenient))
+		}
+	}
 	if !e.NullSafe && types.IsNullable(obj) && !types.IsMixed(obj) {
 		if x.shortCircuit[e.Object] {
 			// `$a?->b->c`: PHP skips the whole chain when $a is null, and b
@@ -1227,6 +1265,14 @@ func (x *fnCtx) skipChain(e ast.Expr) types.Type {
 	}
 	x.skippedChain[e] = true
 	return types.TNull
+}
+
+// forgetChainMarks drops what an earlier pass over a loop marked of e, in
+// skippedChain and shortCircuit: the types may differ on this pass, and
+// this pass decides.
+func (x *fnCtx) forgetChainMarks(e ast.Expr) {
+	delete(x.skippedChain, e)
+	delete(x.shortCircuit, e)
 }
 
 // markShortCircuit records that e's own value is never null, so a chain
@@ -1623,7 +1669,7 @@ func shapeValueTypes(m types.Shape) []types.Type {
 }
 
 func (x *fnCtx) index(e *ast.Index, env *state) types.Type {
-	delete(x.skippedChain, e) // a mark of an earlier pass over a loop: this one decides
+	x.forgetChainMarks(e)
 	if key, ok := x.pathKey(e); ok {
 		if t, ok := env.getPath(key); ok {
 			if mayBeObject(x.pathType(e.Array, env)) {
@@ -1639,6 +1685,13 @@ func (x *fnCtx) index(e *ast.Index, env *state) types.Type {
 	if e.Index == nil {
 		x.report(e.S, P2302, "[] can only be used for writing")
 		return types.TMixed
+	}
+	if x.shortCircuit[e.Array] && types.IsNullable(base) && !types.IsMixed(base) {
+		// `$a?->list[0]`: PHP skips the offset with the rest of the chain
+		// when $a is null, and the list itself is never null.
+		t := x.indexType(types.StripNull(base), e, env, false, false)
+		x.markShortCircuit(e, t)
+		return types.Nullable(t)
 	}
 	if x.keyOfSameArray(e, env) {
 		// A key taken from the array itself is there (writeOffsets).

@@ -1976,7 +1976,7 @@ func (x *fnCtx) mayBeReferenced(e ast.Expr) {
 
 func (x *fnCtx) methodCall(e *ast.MethodCall, env *state, expected types.Type) types.Type {
 	defer x.unresolvedCall(e.S, e.Args)
-	delete(x.skippedChain, e) // a mark of an earlier pass over a loop: this one decides
+	x.forgetChainMarks(e)
 	if key, ok := x.pathKey(e); ok {
 		if t, ok := env.getPath(key); ok {
 			// The method runs all the same, though its result is the one
