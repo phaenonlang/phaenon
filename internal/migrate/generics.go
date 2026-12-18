@@ -19,6 +19,7 @@ package migrate
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -833,18 +834,18 @@ func (l *lifter) templates(d *doc, native []*ast.TypeParam, nameEnd int, sc scop
 		}
 		bound := atoms{"mixed": true}
 		if t.Bound != nil {
-			b, ok := render(t.Bound)
-			if !ok {
-				keep("the bound %s has no Phaenon spelling", t.Bound)
+			b, refused := spelling(t.Bound, false)
+			if b == "" {
+				keep("the bound %s %s", t.Bound, orNoSpelling(refused, "has no Phaenon spelling"))
 				continue
 			}
 			p += " of " + b
 			bound = l.docAtoms(t.Bound, sc)
 		}
 		if t.Default != nil {
-			def, ok := render(t.Default)
-			if !ok {
-				keep("the default %s has no Phaenon spelling", t.Default)
+			def, refused := spelling(t.Default, false)
+			if def == "" {
+				keep("the default %s %s", t.Default, orNoSpelling(refused, "has no Phaenon spelling"))
 				continue
 			}
 			p += " = " + def
@@ -891,9 +892,9 @@ func (l *lifter) superType(d *doc, g *group, clauses []*ast.NamedType, sc scope)
 	}
 	var args []string
 	for _, a := range t.Args {
-		s, ok := render(a)
-		if !ok {
-			l.note(off, "kept %s %s: the argument %s has no Phaenon spelling", g.tag, t.Name, a)
+		s, refused := spelling(a, false)
+		if s == "" {
+			l.note(off, "kept %s %s: the argument %s %s", g.tag, t.Name, a, orNoSpelling(refused, "has no Phaenon spelling"))
 			return
 		}
 		args = append(args, s)
@@ -1059,14 +1060,14 @@ func (l *lifter) paramDocs(params []*ast.Param, lifted map[string]string, sc sco
 // return) the decision is made on the signature the emitter compiles
 // under the override-erasure rule, when the rule changes it.
 func (l *lifter) liftable(off int, g *group, docT *docblock.TypeNode, native ast.TypeExpr, sc scope, untyped bool, ov *overrideCtx, slot int) (string, bool) {
-	if written := l.nativeText(native); native != nil && phaenonSpelled(written) {
+	if native != nil && phaenonSpelled(native) {
 		// A declaration already written in Phaenon (a .phn lifted again) is
 		// the type; the tag is a leftover of an earlier edit and goes.
-		return written, true
+		return l.nativeText(native), true
 	}
-	text, ok := render(docT)
-	if !ok {
-		l.note(off, "kept %s %s: no Phaenon spelling for it", g.tag, docT)
+	text, refused := spelling(docT, false)
+	if text == "" {
+		l.note(off, "kept %s %s: %s", g.tag, docT, itsSpelling(refused))
 		return "", false
 	}
 	if mentionsUnlifted(docT, sc) {
@@ -1149,17 +1150,23 @@ func nativeText(t types.Type) string {
 
 // phaenonSpelled reports whether a declared type uses Phaenon syntax — type
 // arguments, a closure signature, a tuple, `bytes` — which PHP could not
-// have declared, so that a docblock cannot be its source.
-func phaenonSpelled(text string) bool {
-	if strings.ContainsAny(text, "<(") {
-		return true
-	}
-	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == '|' || r == '&' || r == '?' }) {
-		if part == "bytes" {
-			return true
+// have declared, so that a docblock cannot be its source. The tree says
+// so, not the text: PHP's own DNF types, `(A&B)|null`, have parentheses
+// too, and their tags are lifted as any other's.
+func phaenonSpelled(t ast.TypeExpr) bool {
+	found := false
+	ast.Inspect(t, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.ClosureType, *ast.TupleType:
+			found = true
+		case *ast.NamedType:
+			if len(n.TypeArgs) > 0 || n.Name.Kind == ast.NameUnqualified && len(n.Name.Parts) == 1 && n.Name.Parts[0] == "bytes" {
+				found = true
+			}
 		}
-	}
-	return false
+		return !found
+	})
+	return found
 }
 
 func mentionsUnlifted(t *docblock.TypeNode, sc scope) bool {
@@ -1243,6 +1250,49 @@ func typeName(name string) bool {
 // render spells a docblock type in Phaenon's syntax, where it has a
 // spelling in a declaration.
 func render(n *docblock.TypeNode) (string, bool) { return renderType(n, false) }
+
+// spelling is renderType for a type the lift is to write into a
+// declaration, alias saying the declaration is a `type`'s: the spelling,
+// or "" and why there is none. A spelling the parser refuses is none: the
+// lift writes only what reads back, so that a spelling renderType gets
+// wrong, or one the grammar lacks, keeps its tag with a note instead of
+// breaking the file, as a type without a spelling does (design/generics.md
+// §11, the safety rule). refused is "" when the type has no spelling at
+// all, and otherwise says what the parser makes of the one it has.
+func spelling(n *docblock.TypeNode, alias bool) (text, refused string) {
+	text, ok := renderType(n, alias)
+	if !ok {
+		return "", ""
+	}
+	if _, err := parser.ParseType([]byte(text), alias); err != nil {
+		msg := err.Error()
+		var perr *parser.Error
+		if errors.As(err, &perr) {
+			msg = perr.Msg
+		}
+		return "", fmt.Sprintf("is spelled %s, which does not parse: %s", text, msg)
+	}
+	return text, ""
+}
+
+// orNoSpelling is a note's reason, after the type it is about, for a type
+// spelling gave no text for: what the parser refused, or the note's words
+// for a type without a spelling.
+func orNoSpelling(refused, none string) string {
+	if refused == "" {
+		return none
+	}
+	return refused
+}
+
+// itsSpelling is orNoSpelling for a note that names the type before the
+// reason: "it is spelled …", or "no Phaenon spelling for it".
+func itsSpelling(refused string) string {
+	if refused == "" {
+		return "no Phaenon spelling for it"
+	}
+	return "it " + refused
+}
 
 // mapKey is the key of an array type as a map writes it, int|string or
 // within it (a map key outside it is P2518, design/collections.md §2), or
@@ -1396,7 +1446,12 @@ func renderType(n *docblock.TypeNode, alias bool) (string, bool) {
 		if !ok {
 			return "", false
 		}
-		if n.Args[0].Kind == docblock.KindUnion || n.Args[0].Kind == docblock.KindIntersection || anyKey(n.Args[0]) {
+		switch {
+		case n.Args[0].Kind == docblock.KindIntersection:
+			// PHP's DNF spelling: `?` takes no intersection, and a bare one
+			// would swallow nothing of the `|null`.
+			return "(" + inner + ")|null", true
+		case n.Args[0].Kind == docblock.KindUnion || anyKey(n.Args[0]):
 			return inner + "|null", true
 		}
 		return "?" + inner, true
