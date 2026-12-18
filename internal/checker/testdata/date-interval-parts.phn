@@ -1,0 +1,36 @@
+namespace DateIntervalParts;
+
+use DateInterval;
+use DateTimeImmutable;
+use DateTimeInterface;
+
+// A DateInterval's parts are properties PHP keeps without declaring them:
+// y, m, d, h, i, s and invert are ints, f a float, and days the whole
+// number of days of an interval diff() made, false of any other, as
+// PHPStan's stubs have them. Plain PHP, so that PHPStan reads this file
+// as written.
+
+function days(): int
+{
+    return (int) (new DateTimeImmutable('2000-01-01'))->diff(new DateTimeImmutable('2000-01-31'))->days;
+}
+
+function counted(DateTimeInterface $from, DateTimeInterface $to): int
+{
+    return $from->diff($to)->days + date_diff($from, $to)->days;
+}
+
+function parts(DateInterval $interval): string
+{
+    return sprintf('%d-%d-%d %d:%d:%d.%f %d', $interval->y, $interval->m, $interval->d, $interval->h, $interval->i, $interval->s, $interval->f, $interval->invert);
+}
+
+function notCounted(DateInterval $interval): int
+{
+    return $interval->days; // want P2202
+}
+
+function fromString(): int
+{
+    return (new DateInterval('P1D'))->days; // want P2202
+}

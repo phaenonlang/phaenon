@@ -1,0 +1,97 @@
+namespace SplLists;
+
+use SplDoublyLinkedList;
+use SplQueue;
+use SplStack;
+
+// The SPL's doubly linked lists hold values of their TValue, as PHPStan's
+// stub declares them: what pop(), shift(), top(), bottom() and dequeue()
+// return is one of those values, never null for an empty list, which
+// throws (RuntimeException), and add(), push(), unshift() and enqueue()
+// take one. SplStack is a list of its TValue too. Plain PHP, so that
+// PHPStan reads this file as written.
+
+final class Message
+{
+    public function __construct(public readonly string $subject)
+    {
+    }
+}
+
+final class Subscription
+{
+    /** @var SplQueue<Message> */
+    private SplQueue $pending;
+
+    public function __construct()
+    {
+        $this->pending = new SplQueue();
+        $this->pending->enqueue(new Message('a'));
+    }
+
+    public function next(): ?Message
+    {
+        if ($this->pending->isEmpty()) {
+            return null;
+        }
+        $message = $this->pending->dequeue();
+        echo $message->subject, "\n";
+
+        return $message;
+    }
+}
+
+function takesMessage(Message $m): void
+{
+}
+
+/**
+ * @param SplDoublyLinkedList<Message> $list
+ * @param SplQueue<Message> $queue
+ * @param SplStack<Message> $stack
+ */
+function reads(SplDoublyLinkedList $list, SplQueue $queue, SplStack $stack): void
+{
+    takesMessage($list->pop());
+    takesMessage($list->shift());
+    takesMessage($list->top());
+    takesMessage($list->bottom());
+    takesMessage($queue->dequeue());
+    takesMessage($stack->pop());
+    takesMessage($stack->top());
+}
+
+/**
+ * @param SplDoublyLinkedList<Message> $list
+ * @param SplQueue<Message> $queue
+ */
+function writes(SplDoublyLinkedList $list, SplQueue $queue): void
+{
+    $list->push(new Message('b'));
+    $list->unshift(new Message('c'));
+    $list->add(0, new Message('d'));
+    $queue->enqueue(new Message('e'));
+    $list->push('b'); // want P2103
+    $list->unshift('c'); // want P2103
+    $list->add(0, 'd'); // want P2103
+    $queue->enqueue('e'); // want P2103
+}
+
+/**
+ * @param SplQueue<int> $queue
+ */
+function notAString(SplQueue $queue): string
+{
+    return $queue->dequeue(); // want P2202
+}
+
+/**
+ * @extends SplQueue<Message>
+ */
+final class Inbox extends SplQueue
+{
+    public function dequeue(): Message
+    {
+        return parent::dequeue();
+    }
+}

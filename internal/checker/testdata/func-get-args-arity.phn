@@ -1,0 +1,70 @@
+namespace FuncGetArgsArity;
+
+// PHP passes a user function every argument it is given. One whose own
+// body calls func_get_args(), func_get_arg() or func_num_args() reads
+// those beyond its parameters, and takes more arguments than it
+// declares, as PHPStan takes it; a call in a closure, an arrow function
+// or a class declared in the body reads that one's arguments instead.
+// Plain PHP, so that PHPStan reads this file as written.
+
+function sum(int $first): int
+{
+    $total = 0;
+    foreach (func_get_args() as $value) {
+        $total += \is_int($value) ? $value : 0;
+    }
+
+    return $total + $first;
+}
+
+function count(): int
+{
+    return \func_num_args();
+}
+
+final class ClassType
+{
+    public ?string $namespace;
+
+    public function __construct(public ?string $name = null)
+    {
+        $this->namespace = func_num_args() > 1 ? (string) func_get_arg(1) : null; // want P2312
+    }
+
+    public static function second(int $first): mixed
+    {
+        return $first > 0 ? func_get_arg(1) : null;
+    }
+}
+
+function inClosure(int $first): int
+{
+    $read = function (): int {
+        return \count(func_get_args());
+    };
+
+    return $first + $read();
+}
+
+function inArrow(int $first): int
+{
+    $read = fn (): int => func_num_args();
+
+    return $first + $read();
+}
+
+function plain(int $first): int
+{
+    return $first;
+}
+
+function calls(): void
+{
+    echo sum(1, 2, 3), count(1, 2);
+    echo (new ClassType('Foo', 'App'))->namespace;
+    var_dump(ClassType::second(1, 2));
+    echo inClosure(1, 2); // want P2102
+    echo inArrow(1, 2); // want P2102
+    echo plain(1, 2); // want P2102
+    echo strlen('a', 'b'); // want P2102
+}

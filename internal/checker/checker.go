@@ -229,6 +229,10 @@ type Checker struct {
 	// parameter list (mixed, a callable or a Closure without a signature,
 	// a string, an array), which may take any argument by reference.
 	unknownCallee map[*ast.Call]bool
+	// readsArgs says, per declaration of a function or method, whether its
+	// body reads the arguments it is given beyond its parameters
+	// (readsExtraArgs).
+	readsArgs map[ast.Node]bool
 	// inits and initClasses are what the readonly pass reads (readonly.go):
 	// the properties of $this each method body certainly assigns before it
 	// returns, and the classes checked, in order.
