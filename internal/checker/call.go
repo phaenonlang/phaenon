@@ -113,6 +113,55 @@ func isStubFile(f *program.File) bool {
 	return f != nil && strings.HasPrefix(f.Path, "<stub>/")
 }
 
+// readsExtraArgs says whether the callee of sig is a function or method of
+// user code whose own body calls func_get_args(), func_get_arg() or
+// func_num_args(): PHP passes a user function every argument it is given,
+// so such a function takes more arguments than it declares, and PHPStan
+// takes it as variadic. A call in a closure, an arrow function or a class
+// declared in the body reads that one's arguments, and does not count. A
+// function of PHP's own refuses an argument too many whatever it is.
+func (x *fnCtx) readsExtraArgs(sig *signature) bool {
+	var decl ast.Node
+	var body []ast.Stmt
+	switch {
+	case sig.fn != nil && sig.fn.Decl != nil && !isStubFile(sig.fn.File):
+		decl, body = sig.fn.Decl, sig.fn.Decl.Body
+	case sig.meth != nil && sig.meth.Decl != nil && sig.meth.Decl.HasBody && !isStubFile(sig.meth.Class.File):
+		decl, body = sig.meth.Decl, sig.meth.Decl.Body
+	default:
+		return false
+	}
+	if reads, ok := x.c.readsArgs[decl]; ok {
+		return reads
+	}
+	reads := false
+	for _, st := range body {
+		ast.InspectScope(st, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.Closure, *ast.ArrowFunc, *ast.FunctionDecl:
+				return false
+			case *ast.Call:
+				if name, ok := n.Callee.(*ast.Name); ok && len(name.Parts) == 1 &&
+					(name.Kind == ast.NameUnqualified || name.Kind == ast.NameFullyQualified) {
+					switch strings.ToLower(name.Parts[0]) {
+					case "func_get_args", "func_get_arg", "func_num_args":
+						reads = true
+					}
+				}
+			}
+			return !reads
+		})
+		if reads {
+			break
+		}
+	}
+	if x.c.readsArgs == nil {
+		x.c.readsArgs = map[ast.Node]bool{}
+	}
+	x.c.readsArgs[decl] = reads
+	return reads
+}
+
 // ------------------------------------------------------------------ function calls
 
 func (x *fnCtx) call(e *ast.Call, env *state, expected types.Type) types.Type {
@@ -3949,7 +3998,7 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 				p = sig.params[len(sig.params)-1]
 			}
 			if p == nil {
-				if !unpacked && !partial {
+				if !unpacked && !partial && !x.readsExtraArgs(sig) {
 					x.report(a.S, P2102, "%s expects %d argument%s, %d given", sig.name, len(sig.params), plural(len(sig.params)), len(args.Args))
 				}
 				x.expr(a.Value, env, nil)
