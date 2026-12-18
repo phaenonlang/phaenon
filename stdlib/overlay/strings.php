@@ -60,6 +60,16 @@ function mb_substitute_character(string|int|null $substitute_character = null): 
 function parse_url(string $url, int $component = -1): int|string|array|null|false {}
 
 /**
+ * One part of the path asked for (PATHINFO_DIRNAME, _BASENAME, _EXTENSION
+ * or _FILENAME) is a string, '' where the path has none; PATHINFO_ALL, 15
+ * and the default, gives the parts the path has, a directory wherever the
+ * path is not empty.
+ *
+ * @return ($flags is 15 ? ($path is non-empty-string ? array{dirname: string, basename: string, extension?: string, filename: string} : array{dirname?: string, basename: string, extension?: string, filename: string}) : string)
+ */
+function pathinfo(string $path, int $flags = PATHINFO_ALL): array|string {}
+
+/**
  * With an operator the comparison is answered; without one it is -1, 0 or 1.
  *
  * @return ($operator is null ? -1|0|1 : bool)
