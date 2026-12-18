@@ -1060,10 +1060,10 @@ func (l *lifter) paramDocs(params []*ast.Param, lifted map[string]string, sc sco
 // return) the decision is made on the signature the emitter compiles
 // under the override-erasure rule, when the rule changes it.
 func (l *lifter) liftable(off int, g *group, docT *docblock.TypeNode, native ast.TypeExpr, sc scope, untyped bool, ov *overrideCtx, slot int) (string, bool) {
-	if written := l.nativeText(native); native != nil && phaenonSpelled(written) {
+	if native != nil && phaenonSpelled(native) {
 		// A declaration already written in Phaenon (a .phn lifted again) is
 		// the type; the tag is a leftover of an earlier edit and goes.
-		return written, true
+		return l.nativeText(native), true
 	}
 	text, refused := spelling(docT, false)
 	if text == "" {
@@ -1150,17 +1150,23 @@ func nativeText(t types.Type) string {
 
 // phaenonSpelled reports whether a declared type uses Phaenon syntax — type
 // arguments, a closure signature, a tuple, `bytes` — which PHP could not
-// have declared, so that a docblock cannot be its source.
-func phaenonSpelled(text string) bool {
-	if strings.ContainsAny(text, "<(") {
-		return true
-	}
-	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == '|' || r == '&' || r == '?' }) {
-		if part == "bytes" {
-			return true
+// have declared, so that a docblock cannot be its source. The tree says
+// so, not the text: PHP's own DNF types, `(A&B)|null`, have parentheses
+// too, and their tags are lifted as any other's.
+func phaenonSpelled(t ast.TypeExpr) bool {
+	found := false
+	ast.Inspect(t, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.ClosureType, *ast.TupleType:
+			found = true
+		case *ast.NamedType:
+			if len(n.TypeArgs) > 0 || n.Name.Kind == ast.NameUnqualified && len(n.Name.Parts) == 1 && n.Name.Parts[0] == "bytes" {
+				found = true
+			}
 		}
-	}
-	return false
+		return !found
+	})
+	return found
 }
 
 func mentionsUnlifted(t *docblock.TypeNode, sc scope) bool {
@@ -1440,7 +1446,12 @@ func renderType(n *docblock.TypeNode, alias bool) (string, bool) {
 		if !ok {
 			return "", false
 		}
-		if n.Args[0].Kind == docblock.KindUnion || n.Args[0].Kind == docblock.KindIntersection || anyKey(n.Args[0]) {
+		switch {
+		case n.Args[0].Kind == docblock.KindIntersection:
+			// PHP's DNF spelling: `?` takes no intersection, and a bare one
+			// would swallow nothing of the `|null`.
+			return "(" + inner + ")|null", true
+		case n.Args[0].Kind == docblock.KindUnion || anyKey(n.Args[0]):
 			return inner + "|null", true
 		}
 		return "?" + inner, true
