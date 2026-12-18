@@ -72,6 +72,12 @@ type signature struct {
 	// by-reference parameters that leave their argument as it was
 	// (types.CallableParam.Reads).
 	reads map[*program.Param]bool
+	// through marks, once the call is checked, one where an argument
+	// bound a type parameter of the callee's own through a callable whose
+	// parameters hold another of them already decided (throughCallable in
+	// checkCall): a `new` leaves the class's type arguments as it found
+	// them.
+	through bool
 	// value marks the signature of a callable value's type (sigOfCallable):
 	// its parameters' types are what the checker knows of the value, which
 	// PHP does not check of it, and a parameter the type gives no name is
@@ -3010,8 +3016,13 @@ func (x *fnCtx) newExpr(e *ast.New, env *state, expected types.Type) types.Type 
 		for i, tp := range cl.TypeParams {
 			if t, ok := sig.subst[tp.Name]; ok {
 				// Generalised, as PHPStan does: new ArrayObject(['a']) is
-				// ArrayObject<int, string>, not ArrayObject<0, 'a'>.
-				args[i] = widenType(t)
+				// ArrayObject<int, string>, not ArrayObject<0, 'a'>; under
+				// its declared bound, as PHPStan reads the class's
+				// (generaliseInferred).
+				args[i] = generaliseInferred(t, tp, tp.Bound, true, x.p())
+				if sig.through {
+					args[i] = widenType(t) // as before the rule (throughCallable)
+				}
 			} else if want.Name != "" {
 				args[i] = want.Args[i]
 			} else if tp.Default != nil {
@@ -3604,6 +3615,10 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	for _, tp := range sig.typeParams {
 		delete(subst, tp.Name)
 	}
+	// The receiver's type arguments, which a method's own type parameter
+	// reads its bound through (`U of T` on a `Box<string>` is `U of
+	// string`), as PHPStan reads it when it generalises (generaliseInferred).
+	recvSubst := maps.Clone(subst)
 	for i, a := range sig.explicit {
 		if i < len(tps) {
 			subst[tps[i].Name] = a
@@ -3824,6 +3839,49 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		}
 		return false
 	}
+	// throughCallable names the callee's own type parameters an argument
+	// bound through a callable whose parameters hold another of them that
+	// is decided already: `apply('abc', fn($x) => [$x, 'x'])` with
+	// `apply<T, U>(T $v, callable(T): U $f): Box<U>`. PHPStan infers U
+	// with the callable's parameter typed as T itself, generalises it with
+	// T still a type parameter and puts in T's value afterwards, so that
+	// it is a `Box<array{'abc', string}>`. The checker types the closure
+	// with T's value and cannot tell what came of it, so such a call is
+	// left whole as it was before the rule (generaliseInferred): none of
+	// its type parameters is generalised, and its result is no mix of the
+	// two readings (`Pair<string, 5>` of `applyP('abc', fn($x) => 5)`,
+	// which PHPStan has as a `Pair<string, int>`).
+	throughCallable := map[string]bool{}
+	carriesDecided := func(p *program.Param) bool {
+		found := false
+		for _, m := range types.Members(types.Substitute(p.Type, rename)) {
+			c, ok := m.(types.Callable)
+			if !ok || !c.HasSig {
+				continue
+			}
+			for _, cp := range c.Params {
+				types.Walk(cp.Type, func(t types.Type) {
+					if q, ok := t.(types.Param); ok && inferable[q.Name] {
+						if _, decided := subst[q.Name]; decided {
+							found = true
+						}
+					}
+				})
+			}
+		}
+		return found
+	}
+	noteThrough := func(before map[string]types.Type) {
+		for _, tp := range tps[:len(sig.typeParams)] {
+			v, ok := subst[tp.Name]
+			if !ok {
+				continue
+			}
+			if b, had := before[tp.Name]; !had || !types.Equal(b, v) {
+				throughCallable[tp.Name] = true
+			}
+		}
+	}
 	for i, b := range bindings {
 		if x.pipeLeft > 0 && !b.byRef {
 			if x.byValue == nil {
@@ -3928,7 +3986,11 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		// so it is the bound here too, with P3010 where the result has it.
 		if len(inferable) > 0 && !(sig.open && mentionsFreshParam(argTypes[i])) {
 			pt := paramType(b.param)
+			carries, before := carriesDecided(b.param), maps.Clone(subst)
 			unify(pt, argTypes[i], subst, inferable, x.p())
+			if carries {
+				noteThrough(before)
+			}
 			if general != nil {
 				unify(pt, argTypes[i], general, inferable, x.p())
 			}
@@ -4056,7 +4118,11 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 		if len(inferable) > 0 {
 			// Against the declared type, not the one substituted so far: a
 			// closure returning int widens an A first bound to the literal 0.
+			carries, before := carriesDecided(b.param), maps.Clone(subst)
 			unify(types.Substitute(b.param.Type, rename), at, subst, inferable, x.p())
+			if carries {
+				noteThrough(before)
+			}
 		}
 	}
 	// What the place gives a partial application's placeholders joins its
@@ -4076,6 +4142,15 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	// the type expected of it is the closure's (partialChoice), and the
 	// closure is checked against it, as any value is, with the type
 	// parameters chosen.
+	// What the arguments decided, before the expected type has its say:
+	// that alone is generalised in the result (generaliseInferred).
+	fromArgs := map[string]types.Type{}
+	sig.through = len(throughCallable) > 0
+	for _, tp := range tps[:len(sig.typeParams)] {
+		if v, ok := subst[tp.Name]; ok && inferable[tp.Name] && !sig.through {
+			fromArgs[tp.Name] = v
+		}
+	}
 	if len(inferable) > 0 && !partial && expected != nil && sig.ret != nil && !mentionsFreshParam(expected) {
 		unify(renameForeign(types.Substitute(types.Substitute(sig.ret, rename), subst)), expected, subst, inferable, x.p())
 	}
@@ -4430,8 +4505,35 @@ func (x *fnCtx) checkCallArgs(sig *signature, args *ast.ArgList, env *state, spa
 	if ret == nil {
 		ret = types.TMixed
 	} else {
-		ret = types.Substitute(types.Substitute(ret, rename), subst)
+		// A type parameter of the callee's own that the arguments decided is
+		// generalised where the result holds it in a generic class's type
+		// argument, as PHPStan does: `wrap('abc')` is a `Box<string>`. Not
+		// one the expected type changed, nor a partial application's,
+		// whose type parameters are chosen by a rule of their own
+		// (partialChoice).
+		// The generalised type stands in a placeholder of its own while
+		// subst is put in by the callee's declared names: it may name the
+		// caller's `T`, which subst has under the callee's declared names
+		// too.
+		inObjects, generalised := map[string]types.Type{}, map[string]types.Type{}
+		for i, tp := range sig.typeParams {
+			name := tps[i].Name
+			v, ok := subst[name]
+			before, decided := fromArgs[name]
+			if partial || !ok || !decided || !types.Equal(v, before) {
+				continue
+			}
+			if g := generaliseInferred(v, tp, types.Substitute(tp.Bound, recvSubst), false, x.p()); !types.Equal(g, v) {
+				hole := name + "\x00generalised"
+				inObjects[name], generalised[hole] = types.Param{Name: hole}, g
+			}
+		}
+		ret = types.Substitute(generaliseInObjects(types.Substitute(ret, rename), inObjects), subst)
 		ret = renameForeign(ret)
+		// Back before the callee's own type parameters are put in and
+		// closed: one the generalised type still holds is given its value,
+		// or its bound where nothing decided it, as anywhere else.
+		ret = types.Substitute(ret, generalised)
 		ret = types.Substitute(ret, freshOnly(subst))
 		ret = finalizeParams(ret, tps)
 		if mentionsFreshParam(ret) {
