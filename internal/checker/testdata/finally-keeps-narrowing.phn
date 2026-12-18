@@ -1,0 +1,172 @@
+// A finally block runs on every way out of a try statement, the throws
+// included, so it starts from a state wider than the ways that go on past
+// the statement. A variable the block leaves alone keeps there what those
+// ways knew of it: a narrowing made in the try body holds after the block.
+// A variable the block assigns, or one assigned in a catch that goes on,
+// has what the block or the catch left.
+namespace App;
+
+final class Enrolled
+{
+    public function __construct(public readonly string $name)
+    {
+    }
+}
+
+final class Waitlisted extends \RuntimeException
+{
+}
+
+/**
+ * @throws \RuntimeException
+ */
+function enrol(bool $ok): Enrolled|Waitlisted
+{
+    if (!$ok) {
+        throw new \RuntimeException('down');
+    }
+
+    return new Enrolled('me');
+}
+
+function narrowedInTheBody(bool $ok): string
+{
+    try {
+        $enrolment = enrol($ok);
+        if (!$enrolment instanceof Enrolled) {
+            return 'waitlisted';
+        }
+    } finally {
+        echo "cleanup\n";
+    }
+
+    return $enrolment->name;
+}
+
+function nested(bool $ok): string
+{
+    try {
+        try {
+            $enrolment = enrol($ok);
+            if (!$enrolment instanceof Enrolled) {
+                return 'waitlisted';
+            }
+        } finally {
+            echo "inner\n";
+        }
+    } finally {
+        echo "outer\n";
+    }
+
+    return $enrolment->name;
+}
+
+function inALoop(bool $ok): string
+{
+    foreach ([1, 2] as $i) {
+        try {
+            $enrolment = enrol($ok && $i === 1);
+            if (!$enrolment instanceof Enrolled) {
+                continue;
+            }
+        } finally {
+            echo "cleanup\n";
+        }
+
+        return $enrolment->name;
+    }
+
+    return 'none';
+}
+
+function falseRuledOut(string $path): string
+{
+    $h = fopen($path, 'r');
+    if ($h === false) {
+        throw new \RuntimeException('x');
+    }
+    try {
+        $text = fread($h, 10);
+        if (false === $text) {
+            throw new \RuntimeException('y');
+        }
+    } finally {
+        fclose($h);
+    }
+
+    return strtolower($text);
+}
+
+function catchReturns(bool $ok): string
+{
+    try {
+        $enrolment = enrol($ok);
+        if (!$enrolment instanceof Enrolled) {
+            return 'waitlisted';
+        }
+    } catch (\RuntimeException) {
+        return 'down';
+    } finally {
+        echo "cleanup\n";
+    }
+
+    return $enrolment->name;
+}
+
+function catchGoesOn(bool $ok): string
+{
+    try {
+        $enrolment = enrol($ok);
+        if (!$enrolment instanceof Enrolled) {
+            return 'waitlisted';
+        }
+    } catch (\RuntimeException) {
+        $enrolment = new Waitlisted('caught');
+    } finally {
+        echo "cleanup\n";
+    }
+
+    return $enrolment->name; // want P2005
+}
+
+function assignedInTheBlock(bool $ok): ?string
+{
+    try {
+        $enrolment = enrol($ok);
+        if (!$enrolment instanceof Enrolled) {
+            return 'waitlisted';
+        }
+    } finally {
+        $enrolment = null;
+    }
+
+    return $enrolment->name; // want P2105
+}
+
+function definedInACatchThatThrows(bool $ok): string
+{
+    try {
+        enrol($ok);
+    } catch (\RuntimeException $e) {
+        $why = $e->getMessage();
+
+        throw $e;
+    } finally {
+        echo "cleanup\n";
+    }
+
+    return $why; // want P2008
+}
+
+function definedInACatchThatGoesOn(bool $ok): string
+{
+    try {
+        enrol($ok);
+    } catch (\RuntimeException $e) {
+        $why = $e->getMessage();
+    } finally {
+        echo "cleanup\n";
+    }
+
+    return $why; // want P2009
+}

@@ -2035,8 +2035,53 @@ func (x *fnCtx) tryStmt(s *ast.Try, env *state) {
 		// the variable had takes away what a test found of it before, as
 		// one of another type does: the ways in kept what the block has
 		// since changed.
+		//
+		// The block starts from every way into it, the throws included,
+		// so a variable it leaves alone may have a wider type there than
+		// on the ways that go on past the try statement: those keep what
+		// they knew of it, as PHPStan's processFinallyScope keeps a type
+		// the block did not change. Left alone is a variable the block's
+		// text does not name, nor any variable it is a reference to, of
+		// the same type at the block's end as at its start, in a block
+		// that writes no variable without naming it; a closure that holds
+		// it by reference, or a reference the checker does not follow,
+		// may write it there unseen.
+		blockText := x.finallyText(s)
+		unnamed := blockText == nil || writesUnnamed(s.Finally)
+		var named map[string]bool
+		if !unnamed {
+			named = mentionedVariables(*blockText)
+		}
+		leftAlone := func(k string, v varInfo) bool {
+			if unnamed || x.byRef[k] || x.refTaken[k] {
+				return false
+			}
+			was, ok := start.vars[k]
+			if !ok || !types.Equal(was.t, v.t) || was.maybe != v.maybe || named[k] {
+				return false
+			}
+			for _, refs := range []map[string]bool{start.refs[k], fEnv.refs[k]} {
+				for o := range refs {
+					if named[o] {
+						return false
+					}
+				}
+			}
+			return true
+		}
 		for k, v := range fEnv.vars {
 			cur, ok := after.vars[k]
+			if leftAlone(k, v) {
+				if ok && len(cur.conds) > 0 && !types.Equal(cur.t, v.t) {
+					// Its type stands; what the conditions it was assigned
+					// from narrowed goes, as it went when the block's
+					// type, which carries none, was taken: a nest of try
+					// statements carries no more through each meet.
+					cur.conds = nil
+					after.vars[k] = cur
+				}
+				continue
+			}
 			if !ok || !types.Equal(cur.t, v.t) {
 				left := varInfo{t: v.t, maybe: v.maybe && cur.maybe, native: v.native, rewritten: v.rewritten}
 				if truth := verdictOf(v); truth != 0 {
@@ -2061,6 +2106,55 @@ func (x *fnCtx) tryStmt(s *ast.Try, env *state) {
 		return
 	}
 	*env = *joinAll(ends...)
+}
+
+// finallyText is the source of a try statement's finally block: from the
+// end of its body or of its last catch to the end of the statement, nil
+// where the file's source does not hold it.
+func (x *fnCtx) finallyText(s *ast.Try) *string {
+	if x.file == nil || s.S.End > len(x.file.Src) {
+		return nil
+	}
+	from := s.S.Start
+	for _, b := range s.Body {
+		from = max(from, b.Span().End)
+	}
+	for _, c := range s.Catches {
+		from = max(from, c.S.End)
+	}
+	if from > s.S.End {
+		return nil
+	}
+	text := string(x.file.Src[from:s.S.End])
+	if !strings.Contains(strings.ToLower(text), "finally") {
+		return nil
+	}
+	return &text
+}
+
+// mentionedVariables are the names a text holds as `$name`, each a whole
+// word, as variableMentions finds them: read once, for every variable a
+// finally block may leave alone.
+func mentionedVariables(text string) map[string]bool {
+	out := map[string]bool{}
+	for i := 0; i < len(text); i++ {
+		if text[i] != '$' {
+			continue
+		}
+		j := i + 1
+		for j < len(text) {
+			if c := text[j]; c == '_' || c >= 0x80 || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+				j++
+				continue
+			}
+			break
+		}
+		if j > i+1 {
+			out[text[i+1:j]] = true
+		}
+		i = j - 1
+	}
+	return out
 }
 
 // finallyRan gives exit, a state that leaves a try statement, what its
