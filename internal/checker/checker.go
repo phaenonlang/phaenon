@@ -968,6 +968,13 @@ type fnCtx struct {
 	res        *program.Resolver
 	byRef      map[string]bool
 	arrow      bool
+	// holdsItself is the closure literal assigned to a variable its own
+	// use clause takes by reference, by the variable, where that use
+	// holds the closure itself whenever it runs (holdsItself).
+	holdsItself map[*ast.Closure]string
+	// selfRefs indexes the body for closureHoldsItself once it is asked.
+	selfRefs     *selfRefs
+	selfRefsDone bool
 	// method/function being checked (for @phpstan-assert, by-ref params)
 	method   *program.Method
 	function *program.Function

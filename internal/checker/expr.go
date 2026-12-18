@@ -3839,6 +3839,14 @@ func (x *fnCtx) assign(e *ast.Assign, env *state) types.Type {
 	}
 	if e.Op == token.Kind('=') {
 		expected := x.targetType(e.Target, env)
+		if v, ok := e.Target.(*ast.Variable); ok {
+			if cl, ok := unparen(e.Value).(*ast.Closure); ok && x.closureHoldsItself(v.Name, e, cl) {
+				if x.holdsItself == nil {
+					x.holdsItself = map[*ast.Closure]string{}
+				}
+				x.holdsItself[cl] = v.Name
+			}
+		}
 		vt := x.expr(e.Value, env, expected)
 		plain := x.plainValue(e.Value, env) // as the value is read, before the write
 		if lit, ok := e.Target.(*ast.ArrayLit); ok {

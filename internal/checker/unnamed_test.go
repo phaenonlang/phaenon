@@ -84,3 +84,19 @@ func TestUntouchedWritesUnnamed(t *testing.T) {
 	}
 	checkWants(t, b.String(), Options{NoExtraChecks: true})
 }
+
+// TestClosureWritesUnnamed: in a body that may write a variable without
+// naming it, a closure's by-reference use of itself is not taken for the
+// closure (closureHoldsItself), and its call inside is "null is not
+// callable" as before; in a body without one the use holds the closure.
+func TestClosureWritesUnnamed(t *testing.T) {
+	var b strings.Builder
+	body := func(name, doc, params, stmt, want string) {
+		fmt.Fprintf(&b, "\n%sfunction closure%s(%s): int\n{\n    %s\n    $f = function (int $k) use (&$f): int {\n        return $k <= 0 ? 0 : 1 + $f($k - 1);%s\n    };\n\n    return $f(3);\n}\n", doc, name, params, stmt, want)
+	}
+	body("Alone", "", "", "$r = 0;", "")
+	for _, w := range unnamedWrites {
+		body(strings.ToUpper(w.name[:1])+w.name[1:], w.doc, w.params, w.stmt, " // want P2109")
+	}
+	checkWants(t, b.String(), Options{})
+}
