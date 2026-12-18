@@ -1,0 +1,59 @@
+namespace PredicateOfANamespace;
+
+// A call is one of PHP's type tests only where its name resolves to PHP's
+// function: `\PredicateOfANamespace\is_int()` is the namespace's own, and
+// so is `is_int()` written in a namespace that declares one, which PHP
+// looks up before the global function. Such a function proves what its
+// own @phpstan-assert says, and nothing without one.
+
+function is_int(mixed $value): bool
+{
+    return $value !== null;
+}
+
+/**
+ * @phpstan-assert-if-true string $value
+ */
+function is_string(mixed $value): bool
+{
+    return \is_string($value);
+}
+
+function takesString(string $s): void
+{
+}
+
+function takesInt(int $i): void
+{
+}
+
+function qualified(string|int $v): void
+{
+    if (\PredicateOfANamespace\is_int($v)) {
+        return;
+    }
+    takesString($v); // want P2103 "int|string given"
+}
+
+function unqualified(string|int $v): void
+{
+    if (is_int($v)) {
+        takesInt($v); // want P2103 "int|string given"
+    }
+}
+
+function phpsOwn(string|int $v): void
+{
+    if (\is_int($v)) {
+        takesInt($v);
+        return;
+    }
+    takesString($v);
+}
+
+function asserted(string|int $v): void
+{
+    if (is_string($v)) {
+        takesString($v);
+    }
+}

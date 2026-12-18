@@ -2651,10 +2651,13 @@ func (x *fnCtx) predicateCall(e *ast.Call, env *state) (then, els *state, ok boo
 	if !isName || e.Args == nil || len(e.Args.Args) == 0 || e.Args.FirstClassCallable {
 		return nil, nil, false
 	}
-	name := strings.ToLower(n.Parts[len(n.Parts)-1])
 	if len(n.Parts) > 1 && n.Kind != ast.NameFullyQualified {
 		return nil, nil, false
 	}
+	// "" for a function of the project's, `\App\is_int()` or `is_int()` in
+	// a namespace that declares one: no case below is it, and its own
+	// @phpstan-assert, if any, says what it proves.
+	name := x.phpFunction(n)
 	arg := e.Args.Args[0].Value
 	target := predicateTarget(name)
 	if target == nil {

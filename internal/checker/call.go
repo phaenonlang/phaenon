@@ -28,6 +28,18 @@ func (x *fnCtx) lookupFunction(n *ast.Name) *program.Function {
 	return x.p().Function(global)
 }
 
+// phpFunction is the lower-case name of the PHP function a call's name
+// resolves to, "" where it resolves to another or to none. The last
+// segment says nothing by itself: `\App\is_int()` is the namespace's, and
+// so is `is_int()` in a namespace that declares one, which PHP looks up
+// before the global function.
+func (x *fnCtx) phpFunction(n *ast.Name) string {
+	if fn := x.lookupFunction(n); fn != nil && fn.File.IsStub() {
+		return strings.ToLower(fn.Name)
+	}
+	return ""
+}
+
 // signature is a callable's parameters and return type as the call checker
 // sees them, whatever declared it.
 type signature struct {
