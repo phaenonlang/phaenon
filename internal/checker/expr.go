@@ -135,7 +135,7 @@ func (x *fnCtx) exprType(e ast.Expr, env *state, expected types.Type) types.Type
 		return x.isset(e, env)
 	case *ast.Empty:
 		x.idleNullsafe(e.Expr, env, "empty()", "in empty()")
-		x.exprLenient(e.Expr, env)
+		x.exprQuiet(e.Expr, env)
 		return types.TBool
 	case *ast.Exit:
 		if e.Args != nil {
@@ -215,6 +215,22 @@ func (x *fnCtx) exprType(e ast.Expr, env *state, expected types.Type) types.Type
 // exprLenient types an expression without reporting undefined variables
 // or missing offsets (isset/empty/?? operands).
 func (x *fnCtx) exprLenient(e ast.Expr, env *state) types.Type {
+	return x.lenientRead(e, env, false)
+}
+
+// exprQuiet is exprLenient for an operand PHP itself reads quietly: the
+// left side of `??` and `??=`, the operand of isset() and empty(). There
+// PHP reads an offset of null, a bool, a number or a resource as null,
+// without a warning, as it reads a missing one: `$parts[1] ?? $d` with
+// $parts false is $d. So such a member of an offset chain read this way
+// gives null (quietNull), which the test then takes out. Any other
+// lenient read, a path's type (pathType) or the base of a write, keeps
+// the mixed a plain read gives such a member.
+func (x *fnCtx) exprQuiet(e ast.Expr, env *state) types.Type {
+	return x.lenientRead(e, env, true)
+}
+
+func (x *fnCtx) lenientRead(e ast.Expr, env *state, quiet bool) types.Type {
 	if assume := x.c.opts.Assume; assume != nil && e != nil {
 		if a := assume(x.file, e); a != nil {
 			return a
@@ -236,7 +252,7 @@ func (x *fnCtx) exprLenient(e ast.Expr, env *state) types.Type {
 		if t, ok := x.narrowedByLiteralKeys(e, env); ok {
 			return t
 		}
-		base := x.exprLenient(e.Array, env)
+		base := x.lenientRead(e.Array, env, quiet)
 		if inner, ok := unparen(e.Array).(*ast.Index); ok && offsetsOfVariable(inner.Array) {
 			// An offset no value of the array has reads as nothing PHPStan
 			// knows of, even in isset() and ??: an offset of it is one of
@@ -244,11 +260,11 @@ func (x *fnCtx) exprLenient(e ast.Expr, env *state) types.Type {
 			// variable's arrays: a call's result the flow narrowed (an
 			// assertSame()) may have changed since, which PHPStan sees.
 			if key := x.literalOffset(inner, env); key != nil && unsetMissing(x.pathType(inner.Array, env), key) {
-				x.indexType(types.TMixed, e, env, true)
+				x.indexType(types.TMixed, e, env, true, quiet)
 				return types.TError
 			}
 		}
-		return x.indexType(base, e, env, true) // types the key, once
+		return x.indexType(base, e, env, true, quiet) // types the key, once
 	case *ast.PropertyFetch:
 		x.quietOffsets++
 		defer func() { x.quietOffsets-- }()
@@ -257,7 +273,7 @@ func (x *fnCtx) exprLenient(e ast.Expr, env *state) types.Type {
 		x.quietOffsets++
 		defer func() { x.quietOffsets-- }()
 	case *ast.Paren:
-		return x.exprLenient(e.Expr, env)
+		return x.lenientRead(e.Expr, env, quiet)
 	}
 	return x.expr(e, env, nil)
 }
@@ -1632,11 +1648,13 @@ func (x *fnCtx) index(e *ast.Index, env *state) types.Type {
 		x.writeOffsets[e] = true
 		defer delete(x.writeOffsets, e)
 	}
-	return x.indexType(base, e, env, false)
+	return x.indexType(base, e, env, false, false)
 }
 
-// indexType types base[index].
-func (x *fnCtx) indexType(base types.Type, e *ast.Index, env *state, lenient bool) types.Type {
+// indexType types base[index]: lenient where a missing offset is no
+// finding (exprLenient), quiet where PHP itself reads the offset quietly
+// (exprQuiet).
+func (x *fnCtx) indexType(base types.Type, e *ast.Index, env *state, lenient, quiet bool) types.Type {
 	if x.skippedChain[e.Array] {
 		// `$n?->all()[0]` with $n null: PHP skips the offset with the rest
 		// of the chain, reported at the ?->.
@@ -1685,6 +1703,10 @@ func (x *fnCtx) indexType(base types.Type, e *ast.Index, env *state, lenient boo
 			// One byte of UTF-8 text is binary data: it may be part of a
 			// character, as `$b[$i]` on bytes is (strings.md §2).
 			out = append(out, types.TBytes)
+			continue
+		}
+		if quiet && quietNull(m) {
+			out = append(out, types.TNull)
 			continue
 		}
 		switch m := m.(type) {
@@ -1901,6 +1923,18 @@ func arrayBounds(t types.Type) types.Type {
 		}
 		return m
 	})
+}
+
+// quietNull reports a member whose every offset PHP reads as null where it
+// reads quietly (exprQuiet), as php has it of each: null, a bool, an int,
+// a float, a resource. A string has offsets, an object has them or throws,
+// and any other member keeps the type a lenient read gives it.
+func quietNull(m types.Type) bool {
+	switch m.(type) {
+	case types.Null, types.Bool, types.BoolLit, types.Int, types.Float, types.FloatLit, types.Resource:
+		return true
+	}
+	return false
 }
 
 // arrayMembers is t with each ArrayAccess in it read for the offset idx as
@@ -3607,7 +3641,7 @@ func intOrFloat(l, r types.Type) types.Type {
 
 func (x *fnCtx) coalesce(e *ast.Binary, env *state, expected types.Type) types.Type {
 	x.idleNullsafe(e.Left, env, "??", "on the left side of ??")
-	left := x.exprLenient(e.Left, env)
+	left := x.exprQuiet(e.Left, env)
 	switch e.Left.(type) {
 	case *ast.Variable:
 		// Only a variable: a property may be uninitialised, an offset may be
@@ -3756,7 +3790,7 @@ func (x *fnCtx) idleNullsafe(e ast.Expr, env *state, op, where string) {
 func (x *fnCtx) isset(e *ast.Isset, env *state) types.Type {
 	for _, v := range e.Vars {
 		x.idleNullsafe(v, env, "isset()", "in isset()")
-		t := x.exprLenient(v, env)
+		t := x.exprQuiet(v, env)
 		if !types.IsNullable(t) && !types.IsMixed(t) {
 			switch v.(type) {
 			case *ast.Variable:
@@ -3829,7 +3863,7 @@ func (x *fnCtx) assign(e *ast.Assign, env *state) types.Type {
 		return vt
 	}
 	if e.Op == token.T_COALESCE_EQUAL {
-		cur := x.exprLenient(e.Target, env)
+		cur := x.exprQuiet(e.Target, env)
 		php := x.nativeOr(e.Target, cur, env)
 		truth := x.foundBefore(e.Target, env)
 		rightEnv := env.clone()
