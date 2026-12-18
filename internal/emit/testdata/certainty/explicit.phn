@@ -1,0 +1,86 @@
+// What a tag costs. An explicit type argument is erased in the output, and
+// the emitter says the checker's type to PHPStan in a @var whatever PHPStan
+// would infer of the erased call (design/generics.md §3.4). The variable's
+// type is then one of PHPDoc, of which PHPStan, with
+// treatPhpDocTypesAsCertain off, reports no test as always true or always
+// false. The checker reports its own on the source. Each line's comment
+// says what the checker reports there (phn), what PHPStan reports on the
+// output with the tags (kept), and what it reports without them only:
+// lost where the checker reports a finding of its own on the line, alone
+// where it reports none, PHPStan's alone, which the tag takes away
+// (TestExplicitTagCost).
+
+declare(strict_types=1);
+
+final class Box<T> {
+    __construct(public T $v) {}
+}
+
+/**
+ * @return Box<T>
+ */
+function wrap<T>(T $v): Box { return new Box($v); }
+
+// Values PHPStan infers as the tag says: the tag changes no type.
+function alike(string $s): void {
+    $b = new Box<string>($s);
+    echo $b?->v; // phn: P2307; lost: nullsafe.neverNull
+    $c = new Box<string>($s);
+    $d = $c ?? new Box<string>('x'); // phn: P2308; lost: nullCoalesce.variable
+    echo $d->v;
+    $e = new Box<string>($s);
+    if (isset($e)) { // alone: isset.variable
+        echo $e->v;
+    }
+    $f = new Box<string>($s);
+    if (method_exists($f, '__construct')) { // alone: function.alreadyNarrowedType
+        echo "m\n";
+    }
+    $g = wrap<string>($s);
+    assert($g instanceof Box); // phn: P2306; lost: function.alreadyNarrowedType, instanceof.alwaysTrue
+    $h = new Box<string>($s);
+    if (!$h) { // phn: P2402; lost: booleanNot.alwaysFalse
+        echo "never\n"; // phn: P2401
+    }
+    $i = new Box<string>($s);
+    if ($i === null) { // phn: P2305; lost: identical.alwaysFalse
+        echo "never\n";
+    }
+    $j = new Box<string>($s);
+    if (is_object($j)) { // phn: P2402; lost: function.alreadyNarrowedType
+        echo "always\n";
+    }
+}
+
+// Values PHPStan infers narrower than the tag says: the tag is what lets
+// them through where a Box<string> is expected (TestExplicitTypeArgumentTags,
+// testdata/explicit-type-arguments.phn), and costs the same.
+function needed(string $s): void {
+    $b = new Box<string>(strtolower($s));
+    echo $b?->v; // phn: P2307; lost: nullsafe.neverNull
+    $c = new Box<string>(strtolower($s));
+    $d = $c ?? new Box<string>('x'); // phn: P2308; lost: nullCoalesce.variable
+    echo $d->v;
+    $e = new Box<string>(strtolower($s));
+    if (isset($e)) { // alone: isset.variable
+        echo $e->v;
+    }
+    $f = new Box<string>(strtolower($s));
+    if (method_exists($f, '__construct')) { // alone: function.alreadyNarrowedType
+        echo "m\n";
+    }
+    $g = wrap<string>(strtolower($s));
+    assert($g instanceof Box); // phn: P2306; lost: function.alreadyNarrowedType, instanceof.alwaysTrue
+    $h = new Box<string>(strtolower($s));
+    if (!$h) { // phn: P2402; lost: booleanNot.alwaysFalse
+        echo "never\n"; // phn: P2401
+    }
+    $i = new Box<string>(strtolower($s));
+    if ($i === null) { // phn: P2305; lost: identical.alwaysFalse
+        echo "never\n";
+    }
+    $j = new Box<string>(strtolower($s));
+    if (is_object($j)) { // phn: P2402; lost: function.alreadyNarrowedType
+        echo "always\n";
+    }
+}

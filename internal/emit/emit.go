@@ -190,6 +190,7 @@ func compile(src []byte, f *ast.File, opts Options) ([]byte, *lineWriter, error)
 	if err := e.lowerGenerics(f); err != nil {
 		return nil, nil, err
 	}
+	e.noteTraits(f)
 	e.lowerFunctions(f)
 	if opts.File != nil {
 		e.translateWrittenDocs()
@@ -198,6 +199,9 @@ func compile(src []byte, f *ast.File, opts Options) ([]byte, *lineWriter, error)
 	if err := e.lowerTarget(f); err != nil {
 		return nil, nil, err
 	}
+	// Last of the lowerings: a statement whose text another one took
+	// (a folded pipe moves its operands) gets no tag.
+	e.lowerExplicit(f)
 	e.prologue(f)
 	out, w := e.apply()
 	return out, w, nil
@@ -323,6 +327,9 @@ type emitter struct {
 	// exprLines are the first lines of expression bodies' expressions,
 	// which become the statements of blocks (outIndent).
 	exprLines []exprLine
+	// traits are the spans of the file's trait declarations, where an
+	// explicit type argument gets no @var (explicitType).
+	traits []ast.Span
 	// drop are the spans of statements and attribute groups the compiler
 	// removes (dropLines).
 	drop []ast.Span
